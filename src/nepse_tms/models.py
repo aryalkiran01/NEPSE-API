@@ -153,8 +153,8 @@ class Holding:
     def from_api(cls, data: dict[str, Any]) -> "Holding":
         return cls(
             symbol=data.get("scripCode", ""),
-            total_quantity=data.get("totalQuantity") or 0.0,
-            free_quantity=data.get("freeQuantity") or 0.0,
+            total_quantity=float(data.get("totalQuantity") or 0.0),
+            free_quantity=float(data.get("freeQuantity") or 0.0),
             security_name=data.get("securityName"),
             isin=data.get("isin"),
             boid=data.get("boid"),
@@ -184,10 +184,10 @@ class Order:
             exchange_order_id=data.get("exchangeOrderId"),
             symbol=data.get("symbol", ""),
             side=Side(data["buyOrSell"]) if data.get("buyOrSell") else Side.BUY,
-            quantity=data.get("orderQuantity") or 0.0,
-            price=data.get("orderPrice") or 0.0,
-            traded_quantity=data.get("totalTradedQuantity") or 0.0,
-            remaining_quantity=data.get("remainingOrderQuantity") or 0.0,
+            quantity=float(data.get("orderQuantity") or 0.0),
+            price=float(data.get("orderPrice") or 0.0),
+            traded_quantity=float(data.get("totalTradedQuantity") or 0.0),
+            remaining_quantity=float(data.get("remainingOrderQuantity") or 0.0),
             status=data.get("activeStatus"),
             order_time=data.get("orderTime"),
             id=data.get("id"),
@@ -201,6 +201,10 @@ class Order:
     @property
     def is_filled(self) -> bool:
         return self.traded_quantity > 0 and self.remaining_quantity == 0
+
+    @property
+    def is_cancelled(self) -> bool:
+        return (self.status or "").upper() in ("CANCELLED", "CANCELED", "REJECTED")
 
 
 @dataclass(frozen=True)
@@ -222,6 +226,7 @@ class OrderResult:
     message: str | None = None
     problems: list[str] = field(default_factory=list)
     payload: dict[str, Any] = field(default_factory=dict, repr=False)
+    exchange_order_id: str | None = None
 
     def __bool__(self) -> bool:
         return self.submitted
@@ -244,3 +249,14 @@ class Account:
         if self.collateral is None or self.utilized_collateral is None:
             return None
         return self.collateral - self.utilized_collateral
+
+
+@dataclass(frozen=True)
+class ReconciliationResult:
+    """Snapshot comparison of local vs remote state."""
+
+    account: Account
+    orders: list[Order]
+    open_orders: list[Order]
+    holdings: list[Holding]
+    discrepancies: list[str] = field(default_factory=list)
