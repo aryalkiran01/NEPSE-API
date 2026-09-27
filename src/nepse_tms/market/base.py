@@ -116,3 +116,11 @@ class MarketDataProvider(ABC):
     @abstractmethod
     async def stop(self) -> None:
         """Stop background tasks."""
+
+    async def connect(self) -> None:
+        """Alias for start()."""
+        await self.start()
+
+    async def close(self) -> None:
+        """Alias for stop()."""
+        await self.stop()

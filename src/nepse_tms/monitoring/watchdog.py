@@ -255,3 +255,7 @@ class SystemWatchdog:
     def stop(self) -> None:
         """Stop watchdog loop."""
         self._running = False
+
+    async def start(self) -> None:
+        """Alias for start_loop()."""
+        await self.start_loop()
