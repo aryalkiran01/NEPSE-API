@@ -739,7 +739,10 @@ class TelegramControlBot:
                 pos_objs = await self.broker.get_positions()
                 positions = [p if isinstance(p, dict) else p.__dict__ for p in pos_objs]
             except Exception as exc:
-                logger.warning("Failed to fetch positions: %s", exc)
+                logger.warning("Failed to fetch positions from broker: %s", exc)
+
+        if not positions and self.db_writer:
+            positions = await self.db_writer.get_all_positions()
 
         return format_positions(positions)
 
@@ -750,7 +753,10 @@ class TelegramControlBot:
                 ord_objs = await self.broker.get_orders()
                 orders = [o if isinstance(o, dict) else o.__dict__ for o in ord_objs]
             except Exception as exc:
-                logger.warning("Failed to fetch orders: %s", exc)
+                logger.warning("Failed to fetch orders from broker: %s", exc)
+
+        if not orders and self.db_writer:
+            orders = await self.db_writer.get_all_orders()
 
         return format_orders(orders)
 
@@ -769,6 +775,7 @@ class TelegramControlBot:
             events = await self.db_writer.get_recent_system_events(limit=10)
 
         return format_history(events)
+
 
     # -----------------------------------------------------------------
     # Polling Loop

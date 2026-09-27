@@ -386,12 +386,14 @@ class ReconciliationEngine:
         strategy_engine: StrategyEngine,
         risk_engine: RiskEngine,
         order_matcher: Optional[OrderMatcher] = None,
+        db_writer: Optional[Any] = None,
     ) -> None:
         self.store = store
         self.broker = broker
         self.strategy_engine = strategy_engine
         self.risk_engine = risk_engine
         self.order_matcher = order_matcher or OrderMatcher()
+        self.db_writer = db_writer or getattr(store, "writer", None)
         self.reconciliation_complete: bool = False
         self.system_armed: bool = False
 
@@ -495,19 +497,33 @@ class ReconciliationEngine:
         Execute full startup reconciliation protocol across DB, TMS, Strategies, and Risk.
         
         Steps:
-        1. Verify broker authentication & connection.
-        2. Query TMS remote state (holdings, order book).
-        3. Reconcile local vs remote order states (handling all 5 crash scenarios).
-        4. Reconcile holdings against TMS statement.
-        5. Recover strategy states.
-        6. Synchronize free quantity reservations and risk counters.
-        7. Validate global risk rules (kill switch, circuit breaker, daily loss).
-        8. Only allow system to become ARMED if all checks pass cleanly.
+        1. Restore persistent risk state conservatively if present.
+        2. Verify broker authentication & connection.
+        3. Query TMS remote state (holdings, order book).
+        4. Reconcile local vs remote order states (handling all 5 crash scenarios).
+        5. Reconcile holdings against TMS statement.
+        6. Recover strategy states.
+        7. Synchronize free quantity reservations and risk counters.
+        8. Validate global risk rules (kill switch, circuit breaker, daily loss).
+        9. Only allow system to become ARMED if all checks pass cleanly.
         """
         discrepancies: List[str] = []
         reconciled_orders_count = 0
         matched_unknown_count = 0
         recovered_strategies_count = 0
+
+        # Step 0: Hydrate DB store & restore persistent risk state conservatively
+        if hasattr(self.store, "load_from_db"):
+            await self.store.load_from_db()
+
+        if self.db_writer and hasattr(self.db_writer, "get_risk_state"):
+            db_risk_state = await self.db_writer.get_risk_state()
+            if db_risk_state:
+                if db_risk_state.get("kill_switch_state") == "DISABLED":
+                    self.risk_engine.set_kill_switch(KillSwitchState.DISABLED)
+                    discrepancies.append("Restored persistent DISABLED kill switch state from DB")
+                if db_risk_state.get("reconciliation_failures", 0) > 0:
+                    discrepancies.append(f"Restored {db_risk_state['reconciliation_failures']} reconciliation failures from DB")
 
         # Step 1: Check broker connection
         is_auth = await self.broker.is_authenticated()
@@ -684,11 +700,26 @@ class ReconciliationEngine:
             discrepancies.append("Risk Check Failed: Daily Loss Limit Exceeded")
             risk_passed = False
 
-        # Step 8: System Arming Decision
+        # Step 8: System Arming Decision & Event Logging
         self.reconciliation_complete = True
         if risk_passed and not discrepancies:
             self.system_armed = True
             logger.info("Startup reconciliation finished cleanly. System is ARMED.")
+            if self.db_writer and hasattr(self.db_writer, "log_reconciliation_event"):
+                await self.db_writer.log_reconciliation_event(
+                    event_type="STARTUP_RECONCILIATION",
+                    orders_reconciled=reconciled_orders_count,
+                    positions_reconciled=len(tms_holdings),
+                    discrepancies_found=0,
+                    action_taken="ARMED",
+                )
+                await self.db_writer.save_risk_state(
+                    kill_switch_state=self.risk_engine.kill_switch_state.value,
+                    circuit_breaker_state="TRIPPED" if self.risk_engine.circuit_breaker.is_tripped() else "NORMAL",
+                    daily_trade_count=self.risk_engine.daily_trade_count,
+                    daily_loss=self.risk_engine.current_daily_loss,
+                    reconciliation_failures=0,
+                )
         else:
             self.system_armed = False
             self.risk_engine.config.automation_enabled = False
@@ -696,6 +727,24 @@ class ReconciliationEngine:
                 "Startup reconciliation finished with issues. System is NOT ARMED. Reasons: %s",
                 "; ".join(discrepancies),
             )
+            if self.db_writer and hasattr(self.db_writer, "log_reconciliation_event"):
+                await self.db_writer.log_reconciliation_event(
+                    event_type="STARTUP_RECONCILIATION",
+                    orders_reconciled=reconciled_orders_count,
+                    positions_reconciled=len(tms_holdings),
+                    discrepancies_found=len(discrepancies),
+                    action_taken="DISARMED",
+                    details_json=json.dumps({"discrepancies": discrepancies}),
+                )
+                await self.db_writer.save_risk_state(
+                    kill_switch_state=self.risk_engine.kill_switch_state.value,
+                    circuit_breaker_state="TRIPPED" if self.risk_engine.circuit_breaker.is_tripped() else "NORMAL",
+                    daily_trade_count=self.risk_engine.daily_trade_count,
+                    daily_loss=self.risk_engine.current_daily_loss,
+                    reconciliation_failures=len(discrepancies),
+                    automation_disabled_reason="; ".join(discrepancies),
+                )
+
 
         return StartupReconciliationSummary(
             reconciled_orders_count=reconciled_orders_count,
@@ -707,4 +756,5 @@ class ReconciliationEngine:
             system_armed=self.system_armed,
             discrepancies=discrepancies,
         )
+
 

@@ -168,6 +168,15 @@ class AsyncDatabaseWriter:
         entry_price: float,
         state: str = "CREATED",
         oco_enabled: bool = True,
+        user_id: str | None = None,
+        target_price: float | None = None,
+        stop_loss_price: float | None = None,
+        trailing_config_json: str | None = None,
+        filled_quantity: int = 0,
+        remaining_quantity: int = 0,
+        reserved_quantity: int = 0,
+        trigger_state: str | None = None,
+        execution_trigger_ids_json: str | None = None,
         legs_json: str | None = None,
     ) -> int:
         try:
@@ -177,18 +186,31 @@ class AsyncDatabaseWriter:
             if row:
                 await self.db.execute(
                     """UPDATE strategies SET state = ?, legs_json = ?,
+                       user_id = COALESCE(?, user_id),
+                       filled_quantity = ?, remaining_quantity = ?, reserved_quantity = ?,
+                       target_price = COALESCE(?, target_price),
+                       stop_loss_price = COALESCE(?, stop_loss_price),
+                       trailing_config_json = COALESCE(?, trailing_config_json),
+                       trigger_state = COALESCE(?, trigger_state),
+                       execution_trigger_ids_json = COALESCE(?, execution_trigger_ids_json),
                        updated_at = ? WHERE strategy_id = ?""",
-                    (state, legs_json, _now_iso(), strategy_id),
+                    (state, legs_json, user_id, filled_quantity, remaining_quantity, reserved_quantity,
+                     target_price, stop_loss_price, trailing_config_json, trigger_state,
+                     execution_trigger_ids_json, _now_iso(), strategy_id),
                 )
                 return row["id"]
             else:
                 return await self.db.execute_insert(
                     """INSERT INTO strategies
-                       (strategy_id, symbol, side, total_quantity, entry_price,
-                        oco_enabled, state, legs_json)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (strategy_id, symbol.upper(), side, total_quantity,
-                     entry_price, 1 if oco_enabled else 0, state, legs_json),
+                       (strategy_id, user_id, symbol, side, total_quantity, filled_quantity,
+                        remaining_quantity, reserved_quantity, entry_price, target_price,
+                        stop_loss_price, trailing_config_json, oco_enabled, state,
+                        trigger_state, execution_trigger_ids_json, legs_json)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (strategy_id, user_id, symbol.upper(), side, total_quantity, filled_quantity,
+                     remaining_quantity, reserved_quantity, entry_price, target_price,
+                     stop_loss_price, trailing_config_json, 1 if oco_enabled else 0, state,
+                     trigger_state, execution_trigger_ids_json, legs_json),
                 )
         except Exception as exc:
             logger.error("Failed to save strategy %s: %s", strategy_id, exc)
@@ -238,9 +260,14 @@ class AsyncDatabaseWriter:
         requested_price: float,
         state: str = "SUBMITTING",
         strategy_id: str | None = None,
+        user_id: str | None = None,
         leg_id: str | None = None,
         tms_order_id: str | None = None,
+        order_type: str = "LIMIT",
+        filled_quantity: int = 0,
+        remaining_quantity: int = 0,
         submitted_price: float | None = None,
+        avg_fill_price: float | None = None,
         reconciliation_req: bool = False,
         error_message: str | None = None,
     ) -> int:
@@ -252,23 +279,29 @@ class AsyncDatabaseWriter:
                 await self.db.execute(
                     """UPDATE orders SET state = ?, tms_order_id = COALESCE(?, tms_order_id),
                        submitted_price = COALESCE(?, submitted_price),
+                       avg_fill_price = COALESCE(?, avg_fill_price),
+                       filled_quantity = ?, remaining_quantity = ?,
+                       user_id = COALESCE(?, user_id),
                        reconciliation_req = ?, error_message = COALESCE(?, error_message),
                        updated_at = ? WHERE execution_id = ?""",
-                    (state, tms_order_id, submitted_price,
+                    (state, tms_order_id, submitted_price, avg_fill_price,
+                     filled_quantity, remaining_quantity, user_id,
                      1 if reconciliation_req else 0, error_message,
                      _now_iso(), execution_id),
                 )
                 return row["id"]
             else:
+                rem_q = remaining_quantity if remaining_quantity > 0 else (quantity - filled_quantity)
                 return await self.db.execute_insert(
                     """INSERT INTO orders
-                       (execution_id, strategy_id, leg_id, tms_order_id,
-                        symbol, side, quantity, requested_price, submitted_price,
+                       (execution_id, strategy_id, user_id, leg_id, tms_order_id,
+                        symbol, side, order_type, quantity, filled_quantity, remaining_quantity,
+                        requested_price, submitted_price, avg_fill_price,
                         state, reconciliation_req, error_message)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (execution_id, strategy_id, leg_id, tms_order_id,
-                     symbol.upper(), side, quantity, requested_price,
-                     submitted_price, state,
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (execution_id, strategy_id, user_id, leg_id, tms_order_id,
+                     symbol.upper(), side, order_type, quantity, filled_quantity, rem_q,
+                     requested_price, submitted_price, avg_fill_price, state,
                      1 if reconciliation_req else 0, error_message),
                 )
         except Exception as exc:
@@ -318,7 +351,69 @@ class AsyncDatabaseWriter:
             logger.error("Failed to log order event %s: %s", execution_id, exc)
 
     # -----------------------------------------------------------------
-    # Fills
+    # Executions
+    # -----------------------------------------------------------------
+
+    async def save_execution(
+        self,
+        execution_id: str,
+        symbol: str,
+        side: str,
+        quantity: int,
+        limit_price: float,
+        trigger_price: float | None = None,
+        strategy_id: str | None = None,
+        trigger_id: str | None = None,
+        user_id: str | None = None,
+        status: str = "PENDING",
+        raw_payload_json: str | None = None,
+        timestamp_ns: int | None = None,
+    ) -> int:
+        try:
+            row = await self.db.fetch_one(
+                "SELECT id FROM executions WHERE execution_id = ?", (execution_id,)
+            )
+            if row:
+                await self.db.execute(
+                    """UPDATE executions SET status = ?, raw_payload_json = COALESCE(?, raw_payload_json),
+                       updated_at = ? WHERE execution_id = ?""",
+                    (status, raw_payload_json, _now_iso(), execution_id),
+                )
+                return row["id"]
+            else:
+                return await self.db.execute_insert(
+                    """INSERT INTO executions
+                       (execution_id, strategy_id, trigger_id, user_id, symbol, side,
+                        quantity, limit_price, trigger_price, status, raw_payload_json, timestamp_ns)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (execution_id, strategy_id, trigger_id, user_id, symbol.upper(), side,
+                     quantity, limit_price, trigger_price, status, raw_payload_json, timestamp_ns),
+                )
+        except Exception as exc:
+            logger.error("Failed to save execution %s: %s", execution_id, exc)
+            return 0
+
+    async def update_execution_status(self, execution_id: str, status: str) -> None:
+        try:
+            await self.db.execute(
+                "UPDATE executions SET status = ?, updated_at = ? WHERE execution_id = ?",
+                (status, _now_iso(), execution_id),
+            )
+        except Exception as exc:
+            logger.error("Failed to update execution status %s -> %s: %s", execution_id, status, exc)
+
+    async def get_execution(self, execution_id: str) -> dict[str, Any] | None:
+        try:
+            row = await self.db.fetch_one(
+                "SELECT * FROM executions WHERE execution_id = ?", (execution_id,)
+            )
+            return dict(row) if row else None
+        except Exception as exc:
+            logger.error("Failed to fetch execution %s: %s", execution_id, exc)
+            return None
+
+    # -----------------------------------------------------------------
+    # Fills & Fees
     # -----------------------------------------------------------------
 
     async def record_fill(
@@ -330,40 +425,113 @@ class AsyncDatabaseWriter:
         fill_price: float,
         fee: float = 0.0,
         tms_order_id: str | None = None,
+        fill_id: str | None = None,
+        timestamp: str | None = None,
     ) -> int:
+        """
+        Independently record each fill.
+        Duplicate prevention: If an exact fill record exists, returns existing id without duplicating.
+        """
         try:
-            return await self.db.execute_insert(
+            ts = timestamp or _now_iso()
+            # Duplicate fill check
+            check_sql = """SELECT id FROM fills
+                           WHERE execution_id = ?
+                             AND fill_quantity = ?
+                             AND fill_price = ?
+                             AND (fill_id = ? OR fill_id IS NULL)
+                             AND (tms_order_id = ? OR tms_order_id IS NULL)"""
+            existing = await self.db.fetch_one(check_sql, (execution_id, fill_quantity, fill_price, fill_id, tms_order_id))
+            if existing:
+                logger.info("Duplicate fill detected for execution %s; skipping insert.", execution_id)
+                return existing["id"]
+
+            fid = await self.db.execute_insert(
                 """INSERT INTO fills
-                   (execution_id, tms_order_id, symbol, side,
-                    fill_quantity, fill_price, fee)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (execution_id, tms_order_id, symbol.upper(), side,
-                 fill_quantity, fill_price, fee),
+                   (fill_id, execution_id, tms_order_id, symbol, side,
+                    fill_quantity, fill_price, fee, timestamp)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (fill_id, execution_id, tms_order_id, symbol.upper(), side,
+                 fill_quantity, fill_price, fee, ts),
             )
+
+            # Record fee if applicable
+            if fee > 0:
+                await self.record_fee(
+                    execution_id=execution_id,
+                    fill_id=fill_id,
+                    tms_order_id=tms_order_id,
+                    symbol=symbol,
+                    amount=fee,
+                )
+
+            return fid
         except Exception as exc:
             logger.error("Failed to record fill for %s: %s", execution_id, exc)
             return 0
+
+    async def record_fee(
+        self,
+        execution_id: str | None,
+        fill_id: str | None,
+        tms_order_id: str | None,
+        symbol: str | None,
+        amount: float,
+        fee_type: str = "BROKERAGE",
+        currency: str = "NPR",
+    ) -> int:
+        try:
+            return await self.db.execute_insert(
+                """INSERT INTO fees
+                   (execution_id, fill_id, tms_order_id, symbol, fee_type, amount, currency)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (execution_id, fill_id, tms_order_id, symbol.upper() if symbol else None,
+                 fee_type, amount, currency),
+            )
+        except Exception as exc:
+            logger.error("Failed to record fee: %s", exc)
+            return 0
+
+    async def get_fees_by_execution(self, execution_id: str) -> list[dict[str, Any]]:
+        try:
+            rows = await self.db.fetch_all(
+                "SELECT * FROM fees WHERE execution_id = ? ORDER BY timestamp",
+                (execution_id,),
+            )
+            return [dict(r) for r in rows]
+        except Exception as exc:
+            logger.error("Failed to fetch fees for %s: %s", execution_id, exc)
+            return []
 
     # -----------------------------------------------------------------
     # Positions
     # -----------------------------------------------------------------
 
-    async def snapshot_positions(self, positions: list[dict[str, Any]]) -> None:
-        """Snapshot current depository positions."""
+    async def snapshot_positions(
+        self,
+        positions: list[dict[str, Any]],
+        user_id: str | None = None,
+        account_id: str | None = None,
+    ) -> None:
+        """Snapshot current depository positions with user context."""
         try:
             now = _now_iso()
             for pos in positions:
                 await self.db.execute_insert(
                     """INSERT INTO positions
-                       (symbol, total_quantity, free_quantity, avg_cost,
-                        security_name, snapshot_at)
-                       VALUES (?, ?, ?, ?, ?, ?)""",
+                       (user_id, account_id, symbol, total_quantity, free_quantity,
+                        reserved_quantity, avg_cost, security_name, updated_at, snapshot_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
+                        user_id or pos.get("user_id"),
+                        account_id or pos.get("account_id"),
                         pos.get("symbol", "").upper(),
                         pos.get("total_quantity", 0.0),
                         pos.get("free_quantity", 0.0),
+                        pos.get("reserved_quantity", 0.0),
                         pos.get("avg_cost"),
                         pos.get("security_name"),
+                        now,
                         now,
                     ),
                 )
@@ -371,7 +539,105 @@ class AsyncDatabaseWriter:
             logger.error("Failed to snapshot positions: %s", exc)
 
     # -----------------------------------------------------------------
-    # Trades
+    # Risk Events & Risk State
+    # -----------------------------------------------------------------
+
+    async def log_risk_event(
+        self,
+        event_type: str,
+        user_id: str | None = None,
+        symbol: str | None = None,
+        passed: bool = True,
+        reason: str | None = None,
+        kill_switch_active: bool = False,
+        circuit_breaker_active: bool = False,
+        daily_loss: float = 0.0,
+        daily_trade_count: int = 0,
+        details_json: str | None = None,
+    ) -> int:
+        try:
+            return await self.db.execute_insert(
+                """INSERT INTO risk_events
+                   (user_id, event_type, symbol, passed, reason, kill_switch_active,
+                    circuit_breaker_active, daily_loss, daily_trade_count, details_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (user_id, event_type, symbol.upper() if symbol else None,
+                 1 if passed else 0, reason, 1 if kill_switch_active else 0,
+                 1 if circuit_breaker_active else 0, daily_loss, daily_trade_count, details_json),
+            )
+        except Exception as exc:
+            logger.error("Failed to log risk event %s: %s", event_type, exc)
+            return 0
+
+    async def save_risk_state(
+        self,
+        kill_switch_state: str = "ENABLED",
+        circuit_breaker_state: str = "NORMAL",
+        daily_trade_count: int = 0,
+        daily_loss: float = 0.0,
+        reserved_quantities_json: str | None = None,
+        reconciliation_failures: int = 0,
+        automation_disabled_reason: str | None = None,
+    ) -> int:
+        try:
+            return await self.db.execute_insert(
+                """INSERT INTO risk_state
+                   (id, kill_switch_state, circuit_breaker_state, daily_trade_count,
+                    daily_loss, reserved_quantities_json, reconciliation_failures,
+                    automation_disabled_reason, updated_at)
+                   VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                    kill_switch_state = excluded.kill_switch_state,
+                    circuit_breaker_state = excluded.circuit_breaker_state,
+                    daily_trade_count = excluded.daily_trade_count,
+                    daily_loss = excluded.daily_loss,
+                    reserved_quantities_json = excluded.reserved_quantities_json,
+                    reconciliation_failures = excluded.reconciliation_failures,
+                    automation_disabled_reason = excluded.automation_disabled_reason,
+                    updated_at = excluded.updated_at""",
+                (kill_switch_state, circuit_breaker_state, daily_trade_count, daily_loss,
+                 reserved_quantities_json, reconciliation_failures, automation_disabled_reason, _now_iso()),
+            )
+        except Exception as exc:
+            logger.error("Failed to save risk state: %s", exc)
+            return 0
+
+    async def get_risk_state(self) -> dict[str, Any] | None:
+        try:
+            row = await self.db.fetch_one("SELECT * FROM risk_state WHERE id = 1")
+            return dict(row) if row else None
+        except Exception as exc:
+            logger.error("Failed to fetch risk state: %s", exc)
+            return None
+
+    # -----------------------------------------------------------------
+    # Reconciliation Events
+    # -----------------------------------------------------------------
+
+    async def log_reconciliation_event(
+        self,
+        event_type: str,
+        orders_reconciled: int = 0,
+        positions_reconciled: int = 0,
+        discrepancies_found: int = 0,
+        action_taken: str | None = None,
+        details_json: str | None = None,
+    ) -> int:
+        try:
+            return await self.db.execute_insert(
+                """INSERT INTO reconciliation_events
+                   (event_type, orders_reconciled, positions_reconciled,
+                    discrepancies_found, action_taken, details_json)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (event_type, orders_reconciled, positions_reconciled,
+                 discrepancies_found, action_taken, details_json),
+            )
+        except Exception as exc:
+            logger.error("Failed to log reconciliation event %s: %s", event_type, exc)
+            return 0
+
+    # -----------------------------------------------------------------
+    # Trades & P&L
     # -----------------------------------------------------------------
 
     async def record_trade(
@@ -518,8 +784,93 @@ class AsyncDatabaseWriter:
             return 0
 
     # -----------------------------------------------------------------
-    # Query helpers (for reconciliation & analytics)
+    # Repository Query Helpers (for Telegram & Application Layer)
     # -----------------------------------------------------------------
+
+    async def get_all_orders(self, user_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        try:
+            if user_id:
+                rows = await self.db.fetch_all(
+                    "SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (user_id, limit),
+                )
+            else:
+                rows = await self.db.fetch_all(
+                    "SELECT * FROM orders ORDER BY created_at DESC LIMIT ?", (limit,)
+                )
+            return [dict(r) for r in rows]
+        except Exception as exc:
+            logger.error("Failed to fetch orders: %s", exc)
+            return []
+
+    async def get_all_positions(self, user_id: str | None = None) -> list[dict[str, Any]]:
+        try:
+            if user_id:
+                rows = await self.db.fetch_all(
+                    """SELECT p1.* FROM positions p1
+                       INNER JOIN (
+                           SELECT symbol, MAX(id) as max_id FROM positions
+                           WHERE user_id = ? GROUP BY symbol
+                       ) p2 ON p1.id = p2.max_id ORDER BY p1.symbol""",
+                    (user_id,),
+                )
+            else:
+                rows = await self.db.fetch_all(
+                    """SELECT p1.* FROM positions p1
+                       INNER JOIN (
+                           SELECT symbol, MAX(id) as max_id FROM positions GROUP BY symbol
+                       ) p2 ON p1.id = p2.max_id ORDER BY p1.symbol"""
+                )
+            return [dict(r) for r in rows]
+        except Exception as exc:
+            logger.error("Failed to fetch positions: %s", exc)
+            return []
+
+    async def get_all_strategies(self, user_id: str | None = None) -> list[dict[str, Any]]:
+        try:
+            if user_id:
+                rows = await self.db.fetch_all(
+                    "SELECT * FROM strategies WHERE user_id = ? ORDER BY created_at DESC",
+                    (user_id,),
+                )
+            else:
+                rows = await self.db.fetch_all("SELECT * FROM strategies ORDER BY created_at DESC")
+            return [dict(r) for r in rows]
+        except Exception as exc:
+            logger.error("Failed to fetch strategies: %s", exc)
+            return []
+
+    async def get_trade_history(self, user_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        try:
+            rows = await self.db.fetch_all(
+                "SELECT * FROM trades ORDER BY opened_at DESC LIMIT ?", (limit,)
+            )
+            return [dict(r) for r in rows]
+        except Exception as exc:
+            logger.error("Failed to fetch trade history: %s", exc)
+            return []
+
+    async def get_reconciliation_status(self) -> dict[str, Any]:
+        try:
+            row = await self.db.fetch_one(
+                "SELECT * FROM reconciliation_events ORDER BY timestamp DESC LIMIT 1"
+            )
+            return dict(row) if row else {"status": "UNKNOWN", "discrepancies": 0}
+        except Exception as exc:
+            logger.error("Failed to fetch reconciliation status: %s", exc)
+            return {"status": "ERROR", "error": str(exc)}
+
+    async def get_risk_status(self) -> dict[str, Any]:
+        try:
+            state = await self.get_risk_state()
+            recent_events = await self.get_recent_risk_events(limit=5)
+            return {
+                "state": state or {"kill_switch_state": "ENABLED", "circuit_breaker_state": "NORMAL"},
+                "recent_events": recent_events,
+            }
+        except Exception as exc:
+            logger.error("Failed to fetch risk status: %s", exc)
+            return {"error": str(exc)}
 
     async def get_active_strategies(self) -> list[dict[str, Any]]:
         """Fetch strategies in active states for recovery."""
@@ -616,3 +967,32 @@ class AsyncDatabaseWriter:
         except Exception as exc:
             logger.error("Failed to fetch system events: %s", exc)
             return []
+
+    async def get_recent_risk_events(
+        self, user_id: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        try:
+            if user_id:
+                rows = await self.db.fetch_all(
+                    "SELECT * FROM risk_events WHERE user_id = ? ORDER BY timestamp DESC LIMIT ?",
+                    (user_id, limit),
+                )
+            else:
+                rows = await self.db.fetch_all(
+                    "SELECT * FROM risk_events ORDER BY timestamp DESC LIMIT ?", (limit,)
+                )
+            return [dict(r) for r in rows]
+        except Exception as exc:
+            logger.error("Failed to fetch risk events: %s", exc)
+            return []
+
+    async def get_recent_reconciliation_events(self, limit: int = 50) -> list[dict[str, Any]]:
+        try:
+            rows = await self.db.fetch_all(
+                "SELECT * FROM reconciliation_events ORDER BY timestamp DESC LIMIT ?", (limit,)
+            )
+            return [dict(r) for r in rows]
+        except Exception as exc:
+            logger.error("Failed to fetch reconciliation events: %s", exc)
+            return []
+

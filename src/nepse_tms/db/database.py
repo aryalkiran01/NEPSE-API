@@ -42,7 +42,43 @@ class Database:
         await self._conn.executescript(SCHEMA_SQL)
         await self._conn.commit()
 
+        # Run safe migrations for newly added columns
+        await self._migrate_schema()
+
         logger.info("Database connected and schema initialized: %s", self.db_path)
+
+    async def _migrate_schema(self) -> None:
+        """Safely apply column additions for schema upgrades."""
+        migrations = [
+            ("strategies", "user_id", "TEXT"),
+            ("strategies", "filled_quantity", "INTEGER NOT NULL DEFAULT 0"),
+            ("strategies", "remaining_quantity", "INTEGER NOT NULL DEFAULT 0"),
+            ("strategies", "reserved_quantity", "INTEGER NOT NULL DEFAULT 0"),
+            ("strategies", "target_price", "REAL"),
+            ("strategies", "stop_loss_price", "REAL"),
+            ("strategies", "trailing_config_json", "TEXT"),
+            ("strategies", "trigger_state", "TEXT"),
+            ("strategies", "execution_trigger_ids_json", "TEXT"),
+            ("orders", "user_id", "TEXT"),
+            ("orders", "order_type", "TEXT NOT NULL DEFAULT 'LIMIT'"),
+            ("orders", "filled_quantity", "INTEGER NOT NULL DEFAULT 0"),
+            ("orders", "remaining_quantity", "INTEGER NOT NULL DEFAULT 0"),
+            ("orders", "avg_fill_price", "REAL"),
+            ("fills", "fill_id", "TEXT"),
+            ("positions", "user_id", "TEXT"),
+            ("positions", "account_id", "TEXT"),
+            ("positions", "reserved_quantity", "REAL NOT NULL DEFAULT 0.0"),
+            ("positions", "updated_at", "TEXT"),
+        ]
+        for table, col, col_type in migrations:
+            try:
+                table_info = await self.fetch_all(f"PRAGMA table_info({table})")
+                col_names = {row["name"] for row in table_info}
+                if col not in col_names:
+                    await self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}")
+                    await self.conn.commit()
+            except Exception as exc:
+                logger.debug("Migration for %s.%s skipped: %s", table, col, exc)
 
     async def close(self) -> None:
         """Close the database connection."""
