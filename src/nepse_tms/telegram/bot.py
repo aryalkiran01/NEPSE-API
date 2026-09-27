@@ -20,6 +20,8 @@ from nepse_tms.broker import AsyncBroker
 from nepse_tms.db.writer import AsyncDatabaseWriter
 from nepse_tms.errors import InsufficientQuantityError, InvalidPriceError, InvalidQuantityError, OrderRejected, ValidationError
 from nepse_tms.execution.engine import HotPathExecutionEngine
+from nepse_tms.execution.enums import ExecutionOrderState
+
 from nepse_tms.ledger.engine import TradeLedger
 from nepse_tms.market.base import MarketDataProvider
 from nepse_tms.market.events import PriceEvent
@@ -496,9 +498,32 @@ class TelegramControlBot:
             if not risk_result.passed:
                 return f"🚫 <b>ORDER BLOCKED BY RISK ENGINE</b>\n{risk_result.reason}"
 
-        # Dispatch order via Broker/Execution Engine
+        # Dispatch order via Execution Engine (or direct Broker fallback)
         try:
-            if self.broker:
+            side_enum = Side.BUY if tok.side.upper() == "BUY" else Side.SELL
+
+            if self.execution_engine:
+                record = await self.execution_engine.execute_manual_order(
+                    user_id=user_id,
+                    symbol=tok.symbol,
+                    side=side_enum,
+                    quantity=tok.quantity,
+                    price=tok.price,
+                    price_event=price_evt,
+                    free_quantity=free_qty,
+                    available_collateral=collateral,
+                )
+                if record.state in (ExecutionOrderState.SUBMITTED, ExecutionOrderState.ACCEPTED, ExecutionOrderState.FILLED):
+                    await self.notifier.on_order_submitted(
+                        record.exchange_order_id or "ORD-1", tok.symbol, tok.side, tok.quantity, tok.price
+                    )
+                    return f"✅ <b>ORDER SUBMITTED TO TMS</b>\nSymbol: {tok.symbol} | {tok.side} {tok.quantity} @ Rs {tok.price:.1f}"
+                elif record.state == ExecutionOrderState.UNKNOWN:
+                    return f"⚠️ <b>ORDER STATE UNKNOWN</b>\nOrder status is uncertain due to timeout. Reconciling with TMS...\nReason: {record.message}"
+                else:
+                    return f"🚫 <b>ORDER BLOCKED BY RISK ENGINE</b>\n{record.message}"
+
+            elif self.broker:
                 res = await self.broker.place_order(
                     side=tok.side,
                     symbol=tok.symbol,
@@ -514,6 +539,7 @@ class TelegramControlBot:
                     return f"🚫 <b>ORDER BLOCKED BY BROKER</b>\nReason: {res.message}"
             else:
                 return f"✅ <b>ORDER SUBMITTED (Paper)!</b>\nSymbol: {tok.symbol} | {tok.side} {tok.quantity} @ Rs {tok.price:.1f}"
+
 
         except (ValidationError, InvalidQuantityError, InvalidPriceError, InsufficientQuantityError, OrderRejected) as exc:
             return f"🚫 <b>ORDER BLOCKED BY RISK ENGINE</b>\nReason: {exc}"

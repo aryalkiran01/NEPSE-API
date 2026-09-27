@@ -81,6 +81,9 @@ class HotPathExecutionEngine:
             strategy_id=intent.strategy_id,
             leg_id=intent.leg_id,
             symbol=intent.symbol,
+            side=intent.side,
+            quantity=intent.quantity,
+            price=intent.limit_price,
             state=ExecutionOrderState.SUBMITTING,
             intent=intent,
         )
@@ -180,6 +183,122 @@ class HotPathExecutionEngine:
         if self.store:
             self.store.save_execution_record(record)
         return record
+
+    async def execute_manual_order(
+        self,
+        user_id: str,
+        symbol: str,
+        side: Side,
+        quantity: int,
+        price: float,
+        price_event: Optional[PriceEvent] = None,
+        free_quantity: Optional[float] = None,
+        available_collateral: Optional[float] = None,
+    ) -> ExecutionRecord:
+        """
+        Execute a manual order (e.g. from Telegram) through the exact same Risk Engine -> Broker pipeline.
+        Tracks nanosecond metrics, order states (SUBMITTING, SUBMITTED, ACCEPTED, FILLED, REJECTED, UNKNOWN),
+        and handles unknown timeout states safely.
+        """
+        t_trigger = time.perf_counter_ns()
+        exec_id = f"exec-{user_id[:8] if user_id else 'anon'}-{time.perf_counter_ns()}"
+
+        record = ExecutionRecord(
+            execution_id=exec_id,
+            symbol=symbol.strip().upper(),
+            state=ExecutionOrderState.SUBMITTING,
+            user_id=user_id,
+            side=side,
+            quantity=quantity,
+            price=price,
+        )
+
+        # 1. Risk Engine Validation
+        risk_res = self.risk_engine.validate_order(
+            user_id=user_id,
+            symbol=symbol,
+            side=side,
+            quantity=quantity,
+            price=price,
+            price_event=price_event,
+            free_quantity=free_quantity,
+            available_collateral=available_collateral,
+        )
+
+        t_risk_done = time.perf_counter_ns()
+
+        if not risk_res.passed:
+            record.state = ExecutionOrderState.REJECTED
+            record.message = risk_res.reason
+            self.circuit_breaker_record_failure()
+            self.execution_records[record.execution_id] = record
+            if self.store:
+                self.store.save_execution_record(record)
+            return record
+
+        # 2. Broker Order Submission
+        t_req_start = time.perf_counter_ns()
+        try:
+            order_res = await self.broker.place_order(
+                side=side,
+                symbol=symbol,
+                quantity=quantity,
+                price=price,
+            )
+            t_resp_done = time.perf_counter_ns()
+
+            metrics = HotPathMetrics(
+                trigger_timestamp_ns=t_trigger,
+                risk_completion_timestamp_ns=t_risk_done,
+                request_timestamp_ns=t_req_start,
+                response_timestamp_ns=t_resp_done,
+            )
+            record.metrics = metrics
+            record.broker_response = getattr(order_res, "__dict__", {"submitted": getattr(order_res, "submitted", False)})
+
+            if order_res.submitted:
+                record.state = ExecutionOrderState.SUBMITTED
+                record.exchange_order_id = order_res.exchange_order_id
+                record.message = order_res.message or "Order submitted to broker"
+                self.risk_engine.record_trade_execution(record.execution_id)
+                self.risk_engine.circuit_breaker.record_success()
+            else:
+                record.state = ExecutionOrderState.REJECTED
+                record.message = order_res.message or "Broker refused submission"
+                self.circuit_breaker_record_failure()
+
+        except UnknownOrderStateError as exc:
+            t_resp_done = time.perf_counter_ns()
+            metrics = HotPathMetrics(
+                trigger_timestamp_ns=t_trigger,
+                risk_completion_timestamp_ns=t_risk_done,
+                request_timestamp_ns=t_req_start,
+                response_timestamp_ns=t_resp_done,
+            )
+            record.metrics = metrics
+            record.state = ExecutionOrderState.UNKNOWN
+            record.reconciliation_required = True
+            record.message = str(exc)
+            logger.critical("Manual order %s state UNKNOWN after timeout: %s", exec_id, exc)
+            self.circuit_breaker_record_failure()
+
+        except (ValidationError, OrderRejected) as exc:
+            t_resp_done = time.perf_counter_ns()
+            record.state = ExecutionOrderState.REJECTED
+            record.message = str(exc)
+            self.circuit_breaker_record_failure()
+
+        except Exception as exc:
+            t_resp_done = time.perf_counter_ns()
+            record.state = ExecutionOrderState.REJECTED
+            record.message = f"Unexpected execution error: {exc}"
+            self.circuit_breaker_record_failure()
+
+        self.execution_records[record.execution_id] = record
+        if self.store:
+            self.store.save_execution_record(record)
+        return record
+
 
     def circuit_breaker_record_failure(self) -> None:
         self.risk_engine.circuit_breaker.record_failure()
