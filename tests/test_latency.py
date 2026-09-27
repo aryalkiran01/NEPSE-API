@@ -1,208 +1,184 @@
+"""
+Unit Tests for Latency Measurement, Timestamp Ordering, and Analytics.
+"""
 
-import os
+from __future__ import annotations
+
 import time
-import statistics
 
-from nepse_tms import TmsClient
+import pytest
 
-
-# ============================================================
-# TMS 57 CONFIGURATION
-# ============================================================
-
-TMS_URL = os.environ.get("TMS_URL", "https://tms57.nepsetms.com.np")
-USERNAME = os.environ.get("TMS_USERNAME", "")
-PASSWORD = os.environ.get("TMS_PASSWORD", "")
+from nepse_tms.db.database import Database
+from nepse_tms.db.writer import AsyncDatabaseWriter
+from nepse_tms.latency.analytics import LatencyAnalytics
+from nepse_tms.latency.stats import LatencyStats, calculate_stats
+from nepse_tms.latency.tracker import FullLatencyMetrics, LatencyTracker
 
 
-SYMBOL = "NBF3"
+# ---------------------------------------------------------------------
+# Timestamp Ordering & Derived Latencies Tests
+# ---------------------------------------------------------------------
 
-# Number of measurements for lightweight read-only requests
-RUNS = 10
+def test_timestamp_ordering_validation() -> None:
+    t0 = 1_000_000_000
+    t1 = 1_000_100_000
+    t2 = 1_000_200_000
+    t3 = 1_000_300_000
+    t4 = 1_010_000_000
+    t5 = 1_010_500_000
+    t6 = 1_012_000_000
+
+    metrics = FullLatencyMetrics(
+        execution_id="EXEC-1",
+        t0_market_recv_ns=t0,
+        t1_trigger_ns=t1,
+        t2_risk_done_ns=t2,
+        t3_req_start_ns=t3,
+        t4_resp_recv_ns=t4,
+        t5_order_obs_ns=t5,
+        t6_fill_obs_ns=t6,
+    )
+
+    assert metrics.validate_ordering() is True
+
+    # Derived latencies test
+    assert metrics.detection_latency_ns == 100_000  # T1 - T0
+    assert metrics.decision_latency_ns == 100_000   # T2 - T1
+    assert metrics.api_network_latency_ns == 9_700_000  # T4 - T3
+    assert metrics.tms_response_latency_ns == 9_700_000
+    assert metrics.order_confirmation_latency_ns == 500_000  # T5 - T4
+    assert metrics.fill_latency_ns == 1_500_000  # T6 - T5
+    assert metrics.total_latency_ns == 12_000_000  # T6 - T0
+
+    # Millisecond conversions
+    assert metrics.detection_latency_ms == 0.1
+    assert metrics.decision_latency_ms == 0.1
+    assert metrics.api_network_latency_ms == 9.7
+    assert metrics.total_latency_ms == 12.0
 
 
-# ============================================================
-# TIMING HELPER
-# ============================================================
+def test_invalid_timestamp_ordering() -> None:
+    t0 = 1_000_000_000
+    t1 = 1_000_100_000
+    t2 = 1_000_050_000  # Out of order! (T2 < T1)
+    t3 = 1_000_300_000
+    t4 = 1_010_000_000
 
-def measure(name, function, runs=RUNS):
-    times = []
+    metrics = FullLatencyMetrics(
+        execution_id="EXEC-BAD",
+        t0_market_recv_ns=t0,
+        t1_trigger_ns=t1,
+        t2_risk_done_ns=t2,
+        t3_req_start_ns=t3,
+        t4_resp_recv_ns=t4,
+    )
 
-    print("\n" + "-" * 70)
-    print(name)
-    print("-" * 70)
+    assert metrics.validate_ordering() is False
 
-    for i in range(1, runs + 1):
 
-        start = time.perf_counter()
+# ---------------------------------------------------------------------
+# Latency Tracker Builder Test
+# ---------------------------------------------------------------------
 
-        try:
-            result = function()
+def test_latency_tracker_builder() -> None:
+    tracker = LatencyTracker(execution_id="EXEC-BUILD")
+    time.sleep(0.001)
 
-            elapsed_ms = (time.perf_counter() - start) * 1000
-            times.append(elapsed_ms)
+    tracker.mark_t1_trigger()
+    time.sleep(0.001)
 
-            print(
-                f"{i:02d}: "
-                f"{elapsed_ms:8.2f} ms"
-            )
+    tracker.mark_t2_risk_done()
+    time.sleep(0.001)
 
-        except Exception as e:
-            elapsed_ms = (time.perf_counter() - start) * 1000
+    tracker.mark_t3_req_start()
+    time.sleep(0.002)
 
-            print(
-                f"{i:02d}: "
-                f"FAILED after {elapsed_ms:8.2f} ms | "
-                f"{type(e).__name__}: {e}"
-            )
+    tracker.mark_t4_resp_recv()
 
-    if not times:
-        print("\nNo successful measurements.")
-        return None
+    metrics = tracker.build()
 
-    minimum = min(times)
-    maximum = max(times)
-    average = statistics.mean(times)
-    median = statistics.median(times)
+    assert metrics.execution_id == "EXEC-BUILD"
+    assert metrics.validate_ordering() is True
+    assert metrics.total_latency_ns > 0
+    assert metrics.detection_latency_ns > 0
+    assert metrics.decision_latency_ns > 0
+    assert metrics.api_network_latency_ns > 0
 
-    print("\nResults:")
-    print(f"  Min:     {minimum:.2f} ms")
-    print(f"  Average: {average:.2f} ms")
-    print(f"  Median:  {median:.2f} ms")
-    print(f"  Max:     {maximum:.2f} ms")
 
-    if len(times) >= 4:
-        sorted_times = sorted(times)
+# ---------------------------------------------------------------------
+# Percentile Statistics Tests
+# ---------------------------------------------------------------------
 
-        # Ignore the fastest and slowest result
-        trimmed = sorted_times[1:-1]
+def test_calculate_stats_percentiles() -> None:
+    # 100 samples from 1.0 to 100.0 ms
+    samples = [float(i) for i in range(1, 101)]
 
-        print(
-            f"  Trimmed: {statistics.mean(trimmed):.2f} ms"
+    stats = calculate_stats(samples)
+
+    assert stats.count == 100
+    assert stats.average == 50.5
+    assert stats.minimum == 1.0
+    assert stats.maximum == 100.0
+    assert stats.median == 50.5
+    assert 94.0 <= stats.p95 <= 96.0
+    assert 98.0 <= stats.p99 <= 100.0
+
+
+def test_calculate_stats_empty() -> None:
+    stats = calculate_stats([])
+    assert stats.count == 0
+    assert stats.average == 0.0
+    assert stats.median == 0.0
+
+
+# ---------------------------------------------------------------------
+# Latency Analytics Integration & Async Persistence
+# ---------------------------------------------------------------------
+
+@pytest.mark.anyio
+async def test_latency_analytics_summary_and_db(tmp_path) -> None:
+    db_path = str(tmp_path / "test_lat.db")
+    db = Database(db_path)
+    await db.connect()
+    writer = AsyncDatabaseWriter(db)
+
+    analytics = LatencyAnalytics(db_writer=writer)
+
+    # Record sample metrics
+    for i in range(1, 11):
+        t0 = 1_000_000_000
+        t1 = t0 + (i * 100_000)
+        t2 = t1 + (i * 100_000)
+        t3 = t2 + (i * 100_000)
+        t4 = t3 + (i * 1_000_000)
+
+        m = FullLatencyMetrics(
+            execution_id=f"EXEC-{i}",
+            t0_market_recv_ns=t0,
+            t1_trigger_ns=t1,
+            t2_risk_done_ns=t2,
+            t3_req_start_ns=t3,
+            t4_resp_recv_ns=t4,
         )
+        analytics.record_metrics(m)
 
-    return times
+    summary = analytics.get_full_summary(unit="ms")
 
+    assert "detection" in summary
+    assert "decision" in summary
+    assert "api_network" in summary
+    assert "total" in summary
 
-# ============================================================
-# MAIN
-# ============================================================
+    assert summary["total"]["count"] == 10.0
+    assert summary["total"]["minimum"] > 0.0
 
-def main():
+    # Yield to event loop for background tasks to complete
+    import asyncio
+    await asyncio.sleep(0.05)
 
-    print("=" * 70)
-    print("TMS 57 - REAL API LATENCY TEST")
-    print("=" * 70)
+    # Verify DB persistence
+    rows = await db.fetch_all("SELECT * FROM latency_events")
+    assert len(rows) == 10
+    assert rows[0]["execution_id"] == "EXEC-1"
 
-    print(f"\nTMS URL: {TMS_URL}")
-    print(f"Symbol:  {SYMBOL}")
-    print(f"Runs:    {RUNS}")
-
-    client = TmsClient(TMS_URL)
-
-    # ========================================================
-    # LOGIN
-    # ========================================================
-
-    print("\n")
-    print("=" * 70)
-    print("LOGIN LATENCY")
-    print("=" * 70)
-
-    start = time.perf_counter()
-
-    try:
-        account = client.login(
-            USERNAME,
-            PASSWORD,
-        )
-
-        login_ms = (time.perf_counter() - start) * 1000
-
-        print(f"\nLogin completed in: {login_ms:.2f} ms")
-
-        print(f"Member Code: {account.member_code}")
-        print(f"Client ID:   {account.client_id}")
-
-    except Exception as e:
-
-        login_ms = (time.perf_counter() - start) * 1000
-
-        print("\nLOGIN FAILED")
-        print(f"Time:       {login_ms:.2f} ms")
-        print(f"Error Type: {type(e).__name__}")
-        print(f"Error:      {e}")
-
-        return
-
-    # ========================================================
-    # COLLATERAL
-    # ========================================================
-
-    measure(
-        "COLLATERAL REQUEST",
-        lambda: client.collateral(),
-    )
-
-    # ========================================================
-    # HOLDINGS
-    # ========================================================
-
-    measure(
-        "HOLDINGS REQUEST",
-        lambda: client.holdings(),
-    )
-
-    # ========================================================
-    # ORDER BOOK
-    # ========================================================
-
-    measure(
-        "ORDER BOOK REQUEST",
-        lambda: client.order_book(),
-    )
-
-    # ========================================================
-    # SECURITY
-    # ========================================================
-
-    measure(
-        f"SECURITY REQUEST ({SYMBOL})",
-        lambda: client.security(SYMBOL),
-    )
-
-    # ========================================================
-    # PRICE BAND
-    # ========================================================
-
-    print("\n")
-    print("=" * 70)
-    print(f"PRICE BAND REQUEST ({SYMBOL})")
-    print("=" * 70)
-
-    measure(
-        f"PRICE BAND ({SYMBOL})",
-        lambda: client.price_band(SYMBOL),
-    )
-
-    # ========================================================
-    # SUMMARY
-    # ========================================================
-
-    print("\n")
-    print("=" * 70)
-    print("LATENCY TEST COMPLETE")
-    print("=" * 70)
-
-    print("\nIMPORTANT:")
-    print("- These were READ-ONLY API requests.")
-    print("- No BUY order was sent.")
-    print("- No SELL order was sent.")
-    print("- No order was modified.")
-    print("- No order was cancelled.")
-    print("- Results measure your PC -> TMS 57 -> PC round-trip time.")
-    print("- They do NOT measure NEPSE exchange matching latency.")
-
-
-if __name__ == "__main__":
-    main()
+    await db.close()
