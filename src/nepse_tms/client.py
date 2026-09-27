@@ -38,6 +38,7 @@ import base64
 import json
 import logging
 import math
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -54,6 +55,7 @@ from nepse_tms.errors import (
 from nepse_tms.models import (
     Account,
     Holding,
+    LatencyMetrics,
     Order,
     OrderResult,
     PriceBand,
@@ -97,10 +99,12 @@ class TmsClient:
         *,
         timeout: float = 40.0,
         transport: httpx.BaseTransport | None = None,
+        limits: httpx.Limits | None = None,
     ) -> None:
         self.base = base_url.rstrip("/")
+        limits = limits or httpx.Limits(max_keepalive_connections=20, max_connections=50)
         self.http = httpx.Client(
-            timeout=timeout, follow_redirects=True, transport=transport
+            timeout=timeout, follow_redirects=True, transport=transport, limits=limits
         )
         self.client_id: int | None = None
         self.user_id: int | None = None
@@ -512,6 +516,7 @@ class TmsClient:
         Raises:
             OrderRejected: the request failed validation; nothing was sent.
         """
+        t0 = time.perf_counter_ns()
         side = Side.parse(side)
         if quantity <= 0:
             raise OrderRejected("quantity must be positive", ["quantity <= 0"])
@@ -558,15 +563,21 @@ class TmsClient:
             )
 
         payload = self.build_order(sec, side, quantity, price)
+        t1 = time.perf_counter_ns()
 
         if dry_run:
+            t2 = time.perf_counter_ns()
+            latency = LatencyMetrics(t0_prep_start_ns=t0, t1_send_start_ns=t1, t2_recv_done_ns=t2)
             return OrderResult(
                 submitted=False, side=side, symbol=sec.symbol, quantity=quantity,
                 price=price, band=band, dry_run=True,
                 message="validated; not submitted", payload=payload,
+                latency=latency,
             )
 
         response = self.request("POST", "/tmsapi/orderApi/order/", json=payload)
+        t2 = time.perf_counter_ns()
+        latency = LatencyMetrics(t0_prep_start_ns=t0, t1_send_start_ns=t1, t2_recv_done_ns=t2)
         try:
             body = response.json()
             ok = response.status_code == 200 and str(body.get("status")) == "200"
@@ -577,6 +588,7 @@ class TmsClient:
         return OrderResult(
             submitted=ok, side=side, symbol=sec.symbol, quantity=quantity,
             price=price, band=band, message=message, payload=payload,
+            latency=latency,
         )
 
     def build_order(
@@ -704,3 +716,506 @@ class TmsClient:
 
     def __exit__(self, *exc: Any) -> None:
         self.close()
+
+
+class TmsAsyncClient:
+    """
+    An asynchronous authenticated conversation with one TMS broker portal.
+
+    Uses `httpx.AsyncClient` with persistent connection pooling for low-latency
+    asynchronous order execution.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout: float = 40.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+        limits: httpx.Limits | None = None,
+    ) -> None:
+        self.base = base_url.rstrip("/")
+        limits = limits or httpx.Limits(max_keepalive_connections=20, max_connections=50)
+        self.http = httpx.AsyncClient(
+            timeout=timeout, follow_redirects=True, transport=transport, limits=limits
+        )
+        self.client_id: int | None = None
+        self.user_id: int | None = None
+        self.member_code: str | None = None
+        self.client_block: dict[str, Any] | None = None
+        self._host_session_id: str | None = None
+        self._securities: list[Security] | None = None
+
+    @property
+    def _xsrf(self) -> str:
+        values = [c.value for c in self.http.cookies.jar if c.name == "XSRF-TOKEN"]
+        return values[-1] if values else ""
+
+    def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US",
+            "Content-Type": "application/json",
+            "Referer": f"{self.base}/tms",
+            "X-XSRF-TOKEN": self._xsrf,
+        }
+        if self.member_code:
+            headers["MemberCode"] = str(self.member_code)
+        if self.user_id:
+            headers["Request-Owner"] = str(self.user_id)
+        if self._host_session_id:
+            headers["Host-Session-Id"] = self._host_session_id
+        if extra:
+            headers.update(extra)
+        return headers
+
+    @staticmethod
+    def _token_expired(response: httpx.Response) -> bool:
+        if response.status_code not in (401, 500):
+            return False
+        try:
+            return str(response.json().get("level", "")).upper() == "OAUTH"
+        except Exception:
+            return False
+
+    async def refresh(self) -> bool:
+        response = await self.http.post(
+            f"{self.base}/tmsapi/authApi/authenticate/refresh", headers=self._headers()
+        )
+        if response.status_code != 200:
+            if "TOKEN_NOT_EXPIRED" in response.text:
+                return True
+            logger.warning(
+                "token refresh failed: %s %s", response.status_code, response.text[:200]
+            )
+            return False
+        data = response.json().get("data") or {}
+        if "sessionId" in data and "suid" in data:
+            self._host_session_id = _host_session(data["sessionId"], data["suid"])
+        return True
+
+    async def request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        url = f"{self.base}{path}"
+        response = await self.http.request(method, url, headers=self._headers(), **kwargs)
+        if self._token_expired(response):
+            logger.debug("access token expired on %s, refreshing", path)
+            if not await self.refresh():
+                raise NotAuthenticated(
+                    "session expired and could not be refreshed; log in again"
+                )
+            response = await self.http.request(
+                method, url, headers=self._headers(), **kwargs
+            )
+        return response
+
+    async def get_json(self, path: str) -> Any:
+        response = await self.request("GET", path)
+        if response.status_code != 200:
+            raise TmsApiError(
+                f"GET {path} -> {response.status_code}: {response.text[:300]}"
+            )
+        return response.json()
+
+    async def captcha(self) -> tuple[str, bytes]:
+        response = await self.http.get(
+            f"{self.base}/tmsapi/authApi/captcha/id", headers=self._headers()
+        )
+        try:
+            captcha_id = response.json()["id"]
+        except Exception:
+            hint = ""
+            if "html" in response.headers.get("content-type", ""):
+                hint = (
+                    f" — {self.base!r} returned an HTML page rather than JSON. "
+                    "base_url should be just the scheme and host, e.g. "
+                    "'https://tms35.nepsetms.com.np'."
+                )
+            raise TmsApiError(
+                f"could not read a captcha id ({response.status_code}){hint}"
+            ) from None
+        png = (
+            await self.http.get(
+                f"{self.base}/tmsapi/authApi/captcha/image/{captcha_id}",
+                headers=self._headers(),
+            )
+        ).content
+        return captcha_id, png
+
+    async def authenticate(
+        self, username: str, password: str, captcha_id: str, captcha_text: str
+    ) -> dict[str, Any]:
+        response = await self.http.post(
+            f"{self.base}/tmsapi/authApi/authenticate",
+            headers=self._headers(),
+            json={
+                "userName": username,
+                "password": base64.b64encode(password.encode()).decode(),
+                "jwt": "",
+                "otp": "",
+                "captchaIdentifier": captcha_id,
+                "userCaptcha": captcha_text,
+            },
+        )
+        try:
+            body = response.json()
+        except Exception:
+            raise NotAuthenticated(
+                f"login returned unparseable response: {response.text[:200]}"
+            ) from None
+
+        if response.status_code != 200:
+            raise NotAuthenticated(
+                f"login failed ({body.get('status')}): {body.get('message')}",
+                code=str(body.get("status")),
+            )
+
+        data = body["data"]
+        member = data["clientDealerMember"]
+        self.client_block = member["client"]
+        self.client_id = member["client"]["id"]
+        self.user_id = data["user"]["id"]
+        self.member_code = member["member"]["memberCode"]
+        self._host_session_id = _host_session(data["sessionId"], uuid.uuid4())
+        await self.refresh()
+        return data
+
+    async def login(
+        self,
+        username: str,
+        password: str,
+        *,
+        attempts: int = 6,
+        solver: Any | None = None,
+        min_margin: float = 12,
+    ) -> Account:
+        if solver is None:
+            try:
+                from tms_captcha import Solver
+            except ImportError as exc:
+                raise NotAuthenticated(
+                    "captcha solving needs the optional dependency: "
+                    'pip install "nepse-tms-api[captcha]" — or pass a solver, '
+                    "or call authenticate() with a captcha you solved yourself."
+                ) from exc
+            solver = Solver(min_margin=min_margin)
+
+        unreadable = rejected = 0
+        last = "no attempt made"
+        for _ in range(attempts):
+            captcha_id, png = await self.captcha()
+            result = solver.solve(png)
+            if not result.ok:
+                unreadable += 1
+                last = f"captcha unreadable ({result.status.value})"
+                continue
+            try:
+                await self.authenticate(username, password, captcha_id, result.value)
+                return await self.account()
+            except NotAuthenticated as exc:
+                if not exc.retryable:
+                    raise
+                rejected += 1
+                last = str(exc)
+
+        raise NotAuthenticated(
+            f"login failed after {attempts} attempts "
+            f"({unreadable} unreadable, {rejected} rejected). Last: {last}"
+        )
+
+    @property
+    async def authenticated(self) -> bool:
+        if not self.client_id:
+            return False
+        try:
+            await self.collateral()
+            return True
+        except Exception:
+            return False
+
+    async def account(self) -> Account:
+        if not self.client_id:
+            raise NotAuthenticated("not logged in")
+        limits: dict[str, Any] = {}
+        try:
+            limits = await self.collateral()
+        except TmsApiError:
+            pass
+        return Account(
+            client_id=self.client_id,
+            user_id=self.user_id or 0,
+            member_code=self.member_code or "",
+            display_name=(self.client_block or {}).get("displayName"),
+            collateral=limits.get("collateralAmount"),
+            utilized_collateral=limits.get("utilizedcollateralAmount"),
+            raw=self.client_block or {},
+        )
+
+    async def collateral(self) -> dict[str, Any]:
+        return await self.get_json(f"/tmsapi/dashboard/client/collateral/{self.client_id}")
+
+    async def dashboard(self) -> dict[str, Any]:
+        return await self.get_json(f"/tmsapi/dashboard/client/{self.client_id}")
+
+    async def holdings(self, *, held_only: bool = True) -> list[Holding]:
+        rows = await self.get_json(f"/tmsapi/dp-holding/{self.client_id}")
+        holdings = [Holding.from_api(row) for row in rows]
+        if held_only:
+            holdings = [h for h in holdings if h.total_quantity > 0]
+        return sorted(holdings, key=lambda h: -h.total_quantity)
+
+    async def free_quantity(self, symbol: str) -> float:
+        symbol = symbol.strip().upper()
+        for holding in await self.holdings():
+            if holding.symbol.upper() == symbol:
+                return holding.free_quantity
+        return 0.0
+
+    async def order_book(self, symbol: str | None = None) -> list[Order]:
+        rows = await self.get_json(f"/tmsapi/orderApi/orderbook-v2/client/{self.client_id}")
+        orders = [Order.from_api(row) for row in rows]
+        if symbol:
+            want = symbol.strip().upper()
+            orders = [o for o in orders if o.symbol.upper() == want]
+        return orders
+
+    async def securities(self, *, refresh: bool = False) -> list[Security]:
+        if self._securities is None or refresh:
+            rows = await self.get_json("/tmsapi/orderApi/stock/securities")
+            self._securities = [Security.from_api(row) for row in rows]
+        return self._securities
+
+    async def security(self, symbol: str) -> Security:
+        want = symbol.strip().upper()
+        for candidate in await self.securities():
+            if candidate.symbol.upper() == want:
+                return candidate
+        raise SecurityNotFound(f"{symbol!r} is not in the tradable securities list")
+
+    async def ltp(self, security: Security | str) -> float:
+        sec = await self.security(security) if isinstance(security, str) else security
+        payload = await self.get_json(
+            f"/tmsapi/orderApi/stock/validation/ltp/"
+            f"{sec.id}/{sec.exchange_security_id}"
+        )
+        return float(payload["data"])
+
+    async def price_band(self, security: Security | str) -> PriceBand:
+        sec = await self.security(security) if isinstance(security, str) else security
+        ltp = await self.ltp(sec)
+
+        if sec.dpr_low and sec.dpr_high and not (sec.dpr_low <= ltp <= sec.dpr_high):
+            raise StalePrice(
+                f"{sec.symbol}: last traded price {ltp} is outside the day's "
+                f"range {sec.dpr_low}-{sec.dpr_high}, so it is a placeholder "
+                "rather than a real price (the market is most likely closed). "
+                "No usable price band can be derived.",
+                ltp=ltp,
+            )
+
+        try:
+            percent = float(
+                (await self.get_json(
+                    f"/tmsapi/orderApi/stock/validation/stp/{sec.isin}/LTPCF"
+                ))["value"]
+            )
+        except Exception:
+            percent = DEFAULT_BAND_PERCENT
+        return PriceBand(
+            ltp=ltp,
+            low=max(ltp * (100 - percent) / 100, sec.dpr_low),
+            high=min(ltp * (100 + percent) / 100, sec.dpr_high),
+            percent=percent,
+            tick_size=sec.tick_size,
+        )
+
+    async def place_order(
+        self,
+        side: Side | str,
+        symbol: str,
+        quantity: int,
+        price: float,
+        *,
+        dry_run: bool = False,
+        allow_crossing: bool = True,
+        check_band: bool = True,
+    ) -> OrderResult:
+        t0 = time.perf_counter_ns()
+        side = Side.parse(side)
+        if quantity <= 0:
+            raise OrderRejected("quantity must be positive", ["quantity <= 0"])
+
+        sec = await self.security(symbol)
+        band = await self.price_band(sec) if check_band else None
+
+        problems: list[str] = []
+        if band is not None:
+            if not band.on_tick(price):
+                problems.append(f"price {price} is not on the {sec.tick_size} tick")
+            if not band.contains(price):
+                problems.append(
+                    f"price {price} is outside the accepted band {band}; "
+                    "the portal would reject it"
+                )
+        if sec.board_lot and quantity % sec.board_lot:
+            problems.append(f"quantity must be a multiple of {sec.board_lot}")
+        if sec.max_quantity and quantity > sec.max_quantity:
+            problems.append(f"quantity exceeds the maximum {sec.max_quantity}")
+
+        if side is Side.SELL:
+            free = await self.free_quantity(sec.symbol)
+            if quantity > free:
+                problems.append(
+                    f"only {free:.0f} free {sec.symbol} available to sell"
+                )
+
+        if band is not None and not allow_crossing:
+            crosses = (
+                price >= band.ltp if side is Side.BUY else price <= band.ltp
+            )
+            if crosses:
+                problems.append(
+                    f"a {side} at {price} crosses the market (LTP {band.ltp}) "
+                    "and could execute immediately"
+                )
+
+        if problems:
+            raise OrderRejected(
+                f"{side} {quantity} {sec.symbol} @ {price} rejected: "
+                + "; ".join(problems),
+                problems,
+            )
+
+        payload = self.build_order(sec, side, quantity, price)
+        t1 = time.perf_counter_ns()
+
+        if dry_run:
+            t2 = time.perf_counter_ns()
+            latency = LatencyMetrics(t0_prep_start_ns=t0, t1_send_start_ns=t1, t2_recv_done_ns=t2)
+            return OrderResult(
+                submitted=False, side=side, symbol=sec.symbol, quantity=quantity,
+                price=price, band=band, dry_run=True,
+                message="validated; not submitted", payload=payload,
+                latency=latency,
+            )
+
+        response = await self.request("POST", "/tmsapi/orderApi/order/", json=payload)
+        t2 = time.perf_counter_ns()
+        latency = LatencyMetrics(t0_prep_start_ns=t0, t1_send_start_ns=t1, t2_recv_done_ns=t2)
+        try:
+            body = response.json()
+            ok = response.status_code == 200 and str(body.get("status")) == "200"
+            message = body.get("message")
+        except Exception:
+            ok, message = False, response.text[:300]
+
+        return OrderResult(
+            submitted=ok, side=side, symbol=sec.symbol, quantity=quantity,
+            price=price, band=band, message=message, payload=payload,
+            latency=latency,
+        )
+
+    def build_order(
+        self, security: Security, side: Side, quantity: int, price: float
+    ) -> dict[str, Any]:
+        if not self.client_block:
+            raise NotAuthenticated("no client profile on this session; log in first")
+        return {
+            "orderBook": {
+                "orderBookExtensions": [
+                    {
+                        "orderTypes": {"id": 1, "orderTypeCode": "LMT"},
+                        "disclosedQuantity": 0,
+                        "orderValidity": {"id": 1, "orderValidityCode": "DAY"},
+                        "triggerPrice": 0,
+                        "orderPrice": price,
+                        "orderQuantity": quantity,
+                        "remainingOrderQuantity": quantity,
+                        "marketType": {"id": 2, "marketType": "Continuous"},
+                    }
+                ],
+                "exchange": {"id": 1},
+                "dnaConnection": {},
+                "dealer": {},
+                "member": {},
+                "productType": {"id": 1, "productCode": "CNC"},
+                "instrumentType": {"id": 1, "code": "EQ"},
+                "client": self.client_block,
+                "security": {
+                    "id": security.id,
+                    "exchangeSecurityId": security.exchange_security_id,
+                    "marketProtectionPercentage": security.raw.get(
+                        "marketProtectionPercentage", 0
+                    ),
+                    "divisor": security.raw.get("divisor", 100),
+                    "boardLotQuantity": security.board_lot,
+                    "tickSize": security.tick_size,
+                },
+                "accountType": 1,
+                "cpMemberId": 0,
+                "buyOrSell": int(side),
+            },
+            "orderPlacedBy": 2,
+            "exchangeOrderId": None,
+        }
+
+    async def cancel_order(self, exchange_order_id: str) -> bool:
+        response = await self.request(
+            "POST",
+            "/tmsapi/orderApi/order/cancel/",
+            json={
+                "orderBook": None,
+                "orderPlacedBy": 2,
+                "exchangeOrderId": exchange_order_id,
+            },
+        )
+        return response.status_code == 200
+
+    def save(self, path: str | Path) -> None:
+        Path(path).write_text(
+            json.dumps(
+                {
+                    "base_url": self.base,
+                    "cookies": {c.name: c.value for c in self.http.cookies.jar},
+                    "client_id": self.client_id,
+                    "user_id": self.user_id,
+                    "member_code": self.member_code,
+                    "host_session_id": self._host_session_id,
+                    "client_block": self.client_block,
+                },
+                indent=1,
+            )
+        )
+
+    @classmethod
+    def restore(
+        cls, path: str | Path, base_url: str | None = None
+    ) -> "TmsAsyncClient | None":
+        path = Path(path)
+        if not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text())
+        except (json.JSONDecodeError, OSError):
+            return None
+
+        client = cls(base_url or data.get("base_url", ""))
+        host = httpx.URL(client.base).host
+        domain = f".{host}" if host else ""
+        for name, value in (data.get("cookies") or {}).items():
+            client.http.cookies.set(name, value, domain=domain, path="/")
+        client.client_id = data.get("client_id")
+        client.user_id = data.get("user_id")
+        client.member_code = data.get("member_code")
+        client._host_session_id = data.get("host_session_id")
+        client.client_block = data.get("client_block")
+        return client
+
+    async def close(self) -> None:
+        await self.http.aclose()
+
+    async def __aenter__(self) -> "TmsAsyncClient":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.close()

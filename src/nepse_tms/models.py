@@ -208,6 +208,45 @@ class Order:
 
 
 @dataclass(frozen=True)
+class LatencyMetrics:
+    """High-resolution nanosecond latency instrumentation for order execution."""
+
+    t0_prep_start_ns: int
+    t1_send_start_ns: int
+    t2_recv_done_ns: int
+
+    @property
+    def prep_latency_ns(self) -> int:
+        """Nanoseconds spent in request payload preparation and pre-trade safety checks."""
+        return self.t1_send_start_ns - self.t0_prep_start_ns
+
+    @property
+    def network_latency_ns(self) -> int:
+        """Nanoseconds spent in HTTP round-trip dispatch and response receipt."""
+        return self.t2_recv_done_ns - self.t1_send_start_ns
+
+    @property
+    def total_latency_ns(self) -> int:
+        """Total nanoseconds spent from order entry initiation to response receipt."""
+        return self.t2_recv_done_ns - self.t0_prep_start_ns
+
+    @property
+    def prep_latency_ms(self) -> float:
+        """Preparation latency in milliseconds."""
+        return self.prep_latency_ns / 1_000_000.0
+
+    @property
+    def network_latency_ms(self) -> float:
+        """Network round-trip latency in milliseconds."""
+        return self.network_latency_ns / 1_000_000.0
+
+    @property
+    def total_latency_ms(self) -> float:
+        """Total latency in milliseconds."""
+        return self.total_latency_ns / 1_000_000.0
+
+
+@dataclass(frozen=True)
 class OrderResult:
     """
     What happened to a placement request.
@@ -227,6 +266,7 @@ class OrderResult:
     problems: list[str] = field(default_factory=list)
     payload: dict[str, Any] = field(default_factory=dict, repr=False)
     exchange_order_id: str | None = None
+    latency: LatencyMetrics | None = None
 
     def __bool__(self) -> bool:
         return self.submitted
