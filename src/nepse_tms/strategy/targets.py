@@ -64,12 +64,19 @@ def update_trailing_stop(leg: TriggerLeg, current_price: float) -> float:
     return leg.computed_trigger_price
 
 
-def evaluate_trigger(leg: TriggerLeg, current_price: float) -> bool:
+def evaluate_trigger(
+    leg: TriggerLeg, current_price: float, technical_signal: Optional[str] = None
+) -> bool:
     """
     Evaluate deterministically whether a leg's trigger condition is satisfied.
+    If leg.requires_technical_signal is set, it must match technical_signal.
     """
     if leg.triggered:
         return False
+
+    if leg.requires_technical_signal:
+        if not technical_signal or technical_signal.strip().upper() != leg.requires_technical_signal.strip().upper():
+            return False
 
     if leg.trigger_type == TriggerType.TRAILING_STOP:
         update_trailing_stop(leg, current_price)

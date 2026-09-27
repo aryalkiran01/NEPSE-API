@@ -376,16 +376,13 @@ class TelegramControlBot:
 
     async def _handle_signals(self, cmd: ParsedCommand) -> str:
         symbol = cmd.args[0].upper() if cmd.args else "ABC"
-        ltp = 568.0
-        history = None
-        if self.market_provider:
-            evt = await self.market_provider.latest_price(symbol)
-            if evt:
-                ltp = evt.price
-            history = await self.market_provider.get_price_history(symbol)
+        if self.market_provider and self.market_provider.cache:
+            tech = TechnicalSignalService.evaluate_from_cache(symbol, self.market_provider.cache)
+            return tech.to_formatted_str()
 
-        tech = TechnicalSignalService.evaluate(symbol, ltp, price_history=history if history else None)
+        tech = TechnicalSignalService.evaluate(symbol, 568.0)
         return tech.to_formatted_str()
+
 
     async def _handle_buy_review(self, cmd: ParsedCommand, session: Any) -> str:
         if len(cmd.args) < 3:

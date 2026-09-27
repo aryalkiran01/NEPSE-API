@@ -34,6 +34,7 @@ class TriggerLeg:
     triggered_at_ns: Optional[int] = None
     execution_id: Optional[str] = None
     exchange_order_id: Optional[str] = None
+    requires_technical_signal: Optional[str] = None  # Optional "BUY" or "SELL" filter condition
     status: StrategyState = StrategyState.CREATED
 
 

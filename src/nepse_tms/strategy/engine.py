@@ -79,7 +79,9 @@ class StrategyEngine:
         logger.info("Strategy %s cancelled: %s", strategy_id, reason)
         return True
 
-    def on_price_event(self, event: PriceEvent) -> List[ExecutionIntent]:
+    def on_price_event(
+        self, event: PriceEvent, technical_signal: Optional[str] = None
+    ) -> List[ExecutionIntent]:
         """
         Ingest a market PriceEvent and evaluate active strategy triggers deterministically.
         """
@@ -114,7 +116,7 @@ class StrategyEngine:
                     continue
 
                 # Deterministic trigger evaluation
-                is_triggered = evaluate_trigger(leg, event.price)
+                is_triggered = evaluate_trigger(leg, event.price, technical_signal=technical_signal)
 
                 if is_triggered:
                     # DUPLICATE EXECUTION PROTECTION
