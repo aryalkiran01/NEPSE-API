@@ -7,6 +7,13 @@ Python client and execution foundation for NEPSE TMS broker portals.
     ...     broker.get_positions()
 """
 
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
 from nepse_tms.broker import AsyncBroker, Broker, TmsAsyncBroker, TmsBroker
 from nepse_tms.client import (
     DEFAULT_BAND_PERCENT,

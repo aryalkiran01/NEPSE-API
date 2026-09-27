@@ -12,3 +12,20 @@ htmlcov/
 .DS_Store
 .idea/
 .vscode/
+
+# Environment Variables & Secrets
+.env
+.env.*
+!.env.example
+
+# Database & Local Storage
+*.db
+*.sqlite
+*.sqlite3
+nepse_tms.db
+
+# Scratch & Local Logs
+scratch/
+logs/
+*.log
+
