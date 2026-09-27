@@ -456,7 +456,41 @@ class ReconciliationEngine:
 
         return resolved
 
-    async def perform_startup_reconciliation(self) -> StartupReconciliationSummary:
+    def reconcile_holdings(
+        self, local_positions: Dict[str, float], tms_holdings: List[Holding]
+    ) -> List[str]:
+        """
+        Compare local ledger/positions against actual TMS holdings statement.
+        Detects missing positions, unexpected positions, and quantity mismatches.
+        Does NOT automatically execute speculative trades; marks for manual review.
+        """
+        discrepancies: List[str] = []
+        tms_map: Dict[str, Holding] = {h.symbol.upper(): h for h in tms_holdings if h.symbol}
+
+        for sym, local_qty in local_positions.items():
+            sym_clean = sym.strip().upper()
+            if sym_clean not in tms_map:
+                discrepancies.append(
+                    f"UNEXPECTED_LOCAL_POSITION: Local holds {local_qty} of {sym_clean}, but missing in TMS"
+                )
+            else:
+                tms_h = tms_map[sym_clean]
+                if abs(local_qty - tms_h.total_quantity) > 1e-4:
+                    discrepancies.append(
+                        f"HOLDING_QUANTITY_MISMATCH: {sym_clean} local={local_qty} vs TMS={tms_h.total_quantity}"
+                    )
+
+        for sym, tms_h in tms_map.items():
+            if sym not in local_positions:
+                discrepancies.append(
+                    f"UNTRACKED_TMS_POSITION: TMS holds {tms_h.total_quantity} of {sym}, but missing locally"
+                )
+
+        return discrepancies
+
+    async def perform_startup_reconciliation(
+        self, local_positions: Optional[Dict[str, float]] = None
+    ) -> StartupReconciliationSummary:
         """
         Execute full startup reconciliation protocol across DB, TMS, Strategies, and Risk.
         
@@ -464,10 +498,11 @@ class ReconciliationEngine:
         1. Verify broker authentication & connection.
         2. Query TMS remote state (holdings, order book).
         3. Reconcile local vs remote order states (handling all 5 crash scenarios).
-        4. Recover strategy states.
-        5. Synchronize free quantity reservations and risk counters.
-        6. Validate global risk rules (kill switch, circuit breaker, daily loss).
-        7. Only allow system to become ARMED if all checks pass cleanly.
+        4. Reconcile holdings against TMS statement.
+        5. Recover strategy states.
+        6. Synchronize free quantity reservations and risk counters.
+        7. Validate global risk rules (kill switch, circuit breaker, daily loss).
+        8. Only allow system to become ARMED if all checks pass cleanly.
         """
         discrepancies: List[str] = []
         reconciled_orders_count = 0
@@ -511,8 +546,10 @@ class ReconciliationEngine:
 
                 if matched_order.is_filled:
                     record.state = ExecutionOrderState.FILLED
+                    record.filled_quantity = int(matched_order.traded_quantity)
                 elif matched_order.traded_quantity > 0:
                     record.state = ExecutionOrderState.PARTIALLY_FILLED
+                    record.filled_quantity = int(matched_order.traded_quantity)
                 elif matched_order.is_open:
                     record.state = ExecutionOrderState.ACCEPTED
                 elif matched_order.is_cancelled:
@@ -563,7 +600,12 @@ class ReconciliationEngine:
                         record.execution_id,
                     )
 
-        # Step 4: Recover & Sync Strategy Engine States
+        # Step 4: Reconcile Holdings
+        if local_positions is not None:
+            holding_discrepancies = self.reconcile_holdings(local_positions, tms_holdings)
+            discrepancies.extend(holding_discrepancies)
+
+        # Step 5: Recover & Sync Strategy Engine States
         saved_strategies = self.store.get_strategy_configs()
 
         for strategy_id, config in list(saved_strategies.items()):
@@ -609,7 +651,7 @@ class ReconciliationEngine:
             self.strategy_engine.strategies[config.strategy_id] = config
             self.store.save_strategy_config(config)
 
-        # Step 5: Sync Risk Engine Quantity Reservations & Daily Loss
+        # Step 6: Sync Risk Engine Quantity Reservations & Daily Loss
         self.risk_engine.reservation_manager.clear()
         for rec in self.store.get_execution_records().values():
             if rec.state == ExecutionOrderState.ACCEPTED and rec.intent and rec.intent.side == Side.SELL:
@@ -623,7 +665,7 @@ class ReconciliationEngine:
                     rec.symbol, rec.execution_id, rec.intent.quantity, int(free_qty)
                 )
 
-        # Step 6: Risk State Validation Checks
+        # Step 7: Risk State Validation Checks
         risk_passed = True
 
         if self.risk_engine.kill_switch_state == KillSwitchState.DISABLED:
@@ -642,13 +684,14 @@ class ReconciliationEngine:
             discrepancies.append("Risk Check Failed: Daily Loss Limit Exceeded")
             risk_passed = False
 
-        # Step 7: System Arming Decision
+        # Step 8: System Arming Decision
         self.reconciliation_complete = True
         if risk_passed and not discrepancies:
             self.system_armed = True
             logger.info("Startup reconciliation finished cleanly. System is ARMED.")
         else:
             self.system_armed = False
+            self.risk_engine.config.automation_enabled = False
             logger.warning(
                 "Startup reconciliation finished with issues. System is NOT ARMED. Reasons: %s",
                 "; ".join(discrepancies),
@@ -664,3 +707,4 @@ class ReconciliationEngine:
             system_armed=self.system_armed,
             discrepancies=discrepancies,
         )
+
