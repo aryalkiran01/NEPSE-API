@@ -135,6 +135,11 @@ class PriceCache:
 
     get_latest = get
 
+    def get_ltp(self, symbol: str) -> Optional[float]:
+        """Fetch the latest last traded price directly as float."""
+        evt = self.get(symbol)
+        return float(evt.price) if evt and evt.price is not None else None
+
     def get_valid(
         self, symbol: str, max_age_ms: Optional[float] = None
     ) -> Optional[PriceEvent]:

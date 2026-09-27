@@ -49,6 +49,10 @@ class AuthenticationError(TmsApiError):
 NotAuthenticated = AuthenticationError
 
 
+class BrokerConfigurationError(ValueError, TmsError):
+    """Raised when TMS broker ID or base URL is missing or improperly configured."""
+
+
 class ValidationError(TmsError):
     """Base class for pre-trade and parameters validation failures."""
 

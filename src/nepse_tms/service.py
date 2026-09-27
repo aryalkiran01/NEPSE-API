@@ -29,10 +29,11 @@ import os
 import signal
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from nepse_tms.broker import AsyncBroker, TmsAsyncBroker
 from nepse_tms.broker_paper import PaperBroker
+from nepse_tms.broker_resolver import BrokerConfigurationError, resolve_tms_base_url
 from nepse_tms.db.database import Database
 from nepse_tms.db.store import DatabaseStateStore
 from nepse_tms.db.writer import AsyncDatabaseWriter
@@ -66,6 +67,7 @@ class TradingService:
         self,
         mode: TradingMode | str = TradingMode.PAPER,
         db_path: str = "nepse_tms.db",
+        tms_broker_id: Optional[Union[str, int]] = None,
         tms_base_url: Optional[str] = None,
         tms_username: Optional[str] = None,
         tms_password: Optional[str] = None,
@@ -79,7 +81,13 @@ class TradingService:
         else:
             self.mode = TradingMode(str(mode).upper())
         self.db_path = db_path
-        self.tms_base_url = tms_base_url or os.getenv("TMS_BASE_URL")
+        self.tms_broker_id = tms_broker_id or os.getenv("TMS_BROKER_ID")
+        try:
+            self.tms_base_url = resolve_tms_base_url(broker_id=self.tms_broker_id, base_url=tms_base_url)
+        except BrokerConfigurationError:
+            if self.mode in (TradingMode.DRY_RUN, TradingMode.LIVE):
+                raise
+            self.tms_base_url = None
         self.tms_username = tms_username or os.getenv("TMS_USERNAME")
         self.tms_password = tms_password or os.getenv("TMS_PASSWORD")
         self.telegram_token = telegram_token or os.getenv("TELEGRAM_BOT_TOKEN")
@@ -99,6 +107,7 @@ class TradingService:
         self.container = TradingEnvironmentFactory.create_environment(
             mode=self.mode,
             tms_base_url=self.tms_base_url,
+            tms_broker_id=self.tms_broker_id,
             strategy_engine=self.strategy_engine,
             risk_engine=self.risk_engine,
         )
@@ -169,7 +178,12 @@ class TradingService:
         logger.info("Database connected: %s", self.db_path)
 
         # 2. Authenticate TMS Broker / Restore Session
-        if self.mode in (TradingMode.DRY_RUN, TradingMode.LIVE) and self.tms_username and self.tms_password:
+        if (
+            self.mode in (TradingMode.DRY_RUN, TradingMode.LIVE)
+            and self.tms_username
+            and self.tms_password
+            and self.tms_username != "your_tms_username"
+        ):
             logger.info("Authenticating TMS broker session for user=%s...", self.tms_username[:2] + "***")
             try:
                 await self.broker.authenticate(self.tms_username, self.tms_password)

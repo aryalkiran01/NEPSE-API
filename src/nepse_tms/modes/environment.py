@@ -11,16 +11,27 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from nepse_tms.broker import AsyncBroker, TmsAsyncBroker
 from nepse_tms.broker_paper import PaperBroker
+from nepse_tms.broker_resolver import BrokerConfigurationError, resolve_tms_base_url
 from nepse_tms.execution.engine import HotPathExecutionEngine
 from nepse_tms.market.base import MarketDataProvider
 from nepse_tms.market.replay_provider import ReplayMarketDataProvider
 from nepse_tms.market.rumess_provider import RumessMarketDataProvider
 from nepse_tms.market.tms_provider import TmsMarketDataProvider
-from nepse_tms.models import Account, Holding, Order, OrderResult, PriceBand, ReconciliationResult, Security, Side
+from nepse_tms.models import (
+    Account,
+    AccountSnapshot,
+    Holding,
+    Order,
+    OrderResult,
+    PriceBand,
+    ReconciliationResult,
+    Security,
+    Side,
+)
 from nepse_tms.modes.enums import TradingMode
 from nepse_tms.risk.engine import RiskEngine
 from nepse_tms.strategy.engine import StrategyEngine
@@ -54,6 +65,9 @@ class DryRunBrokerWrapper(AsyncBroker):
     async def get_account(self) -> Account:
         return await self.inner_broker.get_account()
 
+    async def get_account_snapshot(self) -> AccountSnapshot:
+        return await self.inner_broker.get_account_snapshot()
+
     async def get_positions(self, *, held_only: bool = True) -> list[Holding]:
         return await self.inner_broker.get_positions(held_only=held_only)
 
@@ -82,6 +96,7 @@ class DryRunBrokerWrapper(AsyncBroker):
         dry_run: bool = True,  # Always forced True
         allow_crossing: bool = True,
         check_band: bool = True,
+        order_mode: str = "NORMAL",
     ) -> OrderResult:
         # Enforce dry_run=True
         return await self.inner_broker.place_order(
@@ -92,6 +107,7 @@ class DryRunBrokerWrapper(AsyncBroker):
             dry_run=True,
             allow_crossing=allow_crossing,
             check_band=check_band,
+            order_mode=order_mode,
         )
 
     async def cancel_order(self, exchange_order_id: str) -> bool:
@@ -131,6 +147,7 @@ class TradingEnvironmentFactory:
     def create_environment(
         mode: TradingMode | str,
         tms_base_url: Optional[str] = None,
+        tms_broker_id: Optional[Union[str, int]] = None,
         replay_events: Optional[list] = None,
         strategy_engine: Optional[StrategyEngine] = None,
         risk_engine: Optional[RiskEngine] = None,
@@ -141,6 +158,13 @@ class TradingEnvironmentFactory:
             parsed_mode = mode
         else:
             parsed_mode = TradingMode(str(mode).upper())
+
+        resolved_tms_url = None
+        try:
+            resolved_tms_url = resolve_tms_base_url(broker_id=tms_broker_id, base_url=tms_base_url)
+        except BrokerConfigurationError:
+            if parsed_mode in (TradingMode.DRY_RUN, TradingMode.LIVE) and broker is None:
+                raise
 
         # REUSE OR CREATE STRATEGY AND RISK ENGINES
         strat_eng = strategy_engine or StrategyEngine()
@@ -166,14 +190,14 @@ class TradingEnvironmentFactory:
 
         elif parsed_mode == TradingMode.DRY_RUN:
             base_b = broker or (
-                TmsAsyncBroker(base_url=tms_base_url) if tms_base_url else PaperBroker()
+                TmsAsyncBroker(base_url=resolved_tms_url) if resolved_tms_url else PaperBroker()
             )
             b_broker = DryRunBrokerWrapper(base_b)
             m_provider = market_provider or _get_default_provider()
 
         elif parsed_mode == TradingMode.LIVE:
             b_broker = broker or (
-                TmsAsyncBroker(base_url=tms_base_url) if tms_base_url else PaperBroker()
+                TmsAsyncBroker(base_url=resolved_tms_url) if resolved_tms_url else PaperBroker()
             )
             m_provider = market_provider or _get_default_provider()
 

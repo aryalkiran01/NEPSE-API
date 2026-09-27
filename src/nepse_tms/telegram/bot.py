@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -25,7 +26,7 @@ from nepse_tms.execution.enums import ExecutionOrderState
 from nepse_tms.ledger.engine import TradeLedger
 from nepse_tms.market.base import MarketDataProvider
 from nepse_tms.market.events import PriceEvent
-from nepse_tms.models import Holding, Order, Side
+from nepse_tms.models import AccountSnapshot, Holding, Order, Side
 from nepse_tms.modes import TradingMode
 from nepse_tms.risk.engine import RiskEngine
 from nepse_tms.risk.enums import KillSwitchState
@@ -61,7 +62,9 @@ from nepse_tms.telegram.formatter import (
     get_order_confirmation_keyboard,
     get_order_input_keyboard,
     get_tms_account_keyboard,
+    get_market_closed_mode_keyboard,
 )
+from nepse_tms.broker_resolver import normalize_broker_id, resolve_tms_base_url
 from nepse_tms.telegram.security import ConfirmationManager, ConfirmationToken, UserSessionManager, decrypt_credential, encrypt_credential
 
 logger = logging.getLogger("nepse_tms.telegram.bot")
@@ -218,7 +221,9 @@ class TelegramControlBot:
         """
         user_id = cmd.user_id or "anonymous"
         session = self.session_manager.get_session(user_id, chat_id=cmd.chat_id)
+        prior_state = session.order_flow_state
         command_name = cmd.command.lower()
+        # New command for selecting order mode when market is closed
         response_text = ""
         reply_markup: Optional[Dict[str, Any]] = None
         success = True
@@ -231,10 +236,10 @@ class TelegramControlBot:
 
             elif command_name in ("/tms", "/tms_account"):
                 if len(cmd.args) >= 3:
-                    tms_id = cmd.args[0]
+                    broker_id = cmd.args[0]
                     username = cmd.args[1]
                     password = cmd.args[2]
-                    session.set_tms_credentials(tms_id, username, password)
+                    session.set_tms_credentials(broker_id, username, password)
                     response_text = await self._handle_tms_test(session)
                 else:
                     response_text = await self._handle_tms_account(session)
@@ -257,6 +262,26 @@ class TelegramControlBot:
 
             elif command_name == "/sell":
                 response_text, reply_markup = await self._handle_order_entry("SELL", cmd, session)
+
+            elif command_name == "/order_mode":
+                # Expecting mode argument e.g., NORMAL or AMO
+                if not cmd.args:
+                    response_text = "❌ Please specify order mode: NORMAL or AMO."
+                    reply_markup = None
+                else:
+                    mode_arg = cmd.args[0].upper()
+                    if mode_arg not in ("NORMAL", "AMO"):
+                        response_text = f"❌ Invalid order mode '{mode_arg}'. Choose NORMAL or AMO."
+                        reply_markup = None
+                    else:
+                        # Store selected mode in draft
+                        session.order_draft["order_mode"] = mode_arg
+                        # Determine side from current flow state
+                        side = "BUY" if "BUY" in session.order_flow_state else "SELL"
+                        # Proceed to price entry prompt
+                        response_text, reply_markup = await self._handle_order_prompt_price(side, session)
+                
+
 
             elif command_name == "/buy_mkt":
                 response_text, reply_markup = await self._handle_order_mkt_price("BUY", session)
@@ -373,8 +398,8 @@ class TelegramControlBot:
             clean_args = cmd.args_str
             if (
                 command_name in ("/connect", "/tms", "/tms_account")
-                or session.order_flow_state == "AWAIT_TMS_PASS"
-                or (cmd.command == "__text__" and "AWAIT_TMS" in session.order_flow_state)
+                or prior_state == "AWAIT_TMS_PASS"
+                or (cmd.command == "__text__" and "AWAIT_TMS" in prior_state)
             ):
                 clean_args = "[REDACTED_CREDENTIALS]"
             await self.db_writer.log_telegram_command(
@@ -401,39 +426,73 @@ class TelegramControlBot:
         has_pass = bool(session.encrypted_pass)
         if session.is_authenticated:
             conn_status = "CONNECTED 🟢"
-        elif session.has_credentials():
-            conn_status = "DISCONNECTED 🔴"
         else:
             conn_status = "NOT CONNECTED 🔴"
 
+        broker_id = session.broker_id or session.tms_id
+        resolved_url = session.tms_url
+        if not resolved_url and broker_id:
+            try:
+                resolved_url = resolve_tms_base_url(broker_id=broker_id)
+            except BrokerConfigurationError:
+                resolved_url = None
+        masked_broker = broker_id if broker_id else None
+        masked_user = (
+            self.session_manager.mask_account_id(session.tms_username or session.tms_user_id)
+            if (session.tms_username or session.tms_user_id)
+            else None
+        )
+
         return format_tms_account_settings(
-            tms_id=session.tms_id,
-            username=session.tms_username or session.tms_user_id,
+            broker_id=masked_broker,
+            tms_url=resolved_url,
+            username=masked_user,
             has_password=has_pass,
             connection_status=conn_status,
         )
 
     async def _handle_tms_test(self, session: Any) -> str:
-        if not session.tms_id or not (session.tms_username or session.tms_user_id) or not session.encrypted_pass:
+        broker_id = session.broker_id or session.tms_id
+        username = session.tms_username or session.tms_user_id
+        has_pass = bool(session.encrypted_pass)
+        resolved_url = session.tms_url
+        if not resolved_url and broker_id:
+            try:
+                resolved_url = resolve_tms_base_url(broker_id=broker_id)
+            except BrokerConfigurationError:
+                resolved_url = None
+
+        if not broker_id or not username or not has_pass:
             return (
-                "⚙️ <b>TMS ACCOUNT</b>\n"
-                "────────────────\n"
-                "TMS ID, Username, and Password must be present before testing connection.\n\n"
-                "Use <b>✏️ Update Credentials</b> or run: <code>/tms &lt;TMS_ID&gt; &lt;USERNAME&gt; &lt;PASSWORD&gt;</code>"
+                "🔐 <b>TMS ACCOUNT</b>\n"
+                "────────────────────\n"
+                "🔴 <b>TMS NOT CONFIGURED</b>\n\n"
+                "Broker ID, Username, and Password must be present before testing connection.\n\n"
+                "Use <b>✏️ UPDATE CREDENTIALS</b> or run: <code>/tms &lt;BROKER_ID&gt; &lt;USERNAME&gt; &lt;PASSWORD&gt;</code>"
             )
 
-        username = session.tms_username or session.tms_user_id
         raw_pass = session.get_password()
         success = False
+        fail_reason = ""
 
         if self.broker:
             try:
+                # Update broker client base URL dynamically if resolved url differs and broker has client
+                if resolved_url and hasattr(self.broker, "client") and hasattr(self.broker.client, "base"):
+                    self.broker.client.base = resolved_url.rstrip("/")
+                if resolved_url and hasattr(self.broker, "base_url"):
+                    self.broker.base_url = resolved_url.rstrip("/")
+
                 acc = await self.broker.authenticate(username, raw_pass)
                 if acc is not None and getattr(self.broker, "is_authenticated", True):
                     success = True
             except Exception as exc:
                 logger.warning("TMS connection test failed for user %s: %s", username, exc)
                 success = False
+                clean_msg = str(exc)
+                if raw_pass in clean_msg:
+                    clean_msg = clean_msg.replace(raw_pass, "[REDACTED]")
+                fail_reason = clean_msg
         else:
             success = True
 
@@ -446,28 +505,36 @@ class TelegramControlBot:
                 "TMS_CONNECTED", f"TMS account <b>{masked_user}</b> connected successfully."
             )
 
-        return format_tms_account_settings(
-            tms_id=session.tms_id,
-            username=username,
-            has_password=bool(session.encrypted_pass),
+        masked_broker = broker_id if broker_id else None
+        masked_user = self.session_manager.mask_account_id(username) if username else None
+
+        resp = format_tms_account_settings(
+            broker_id=masked_broker,
+            tms_url=resolved_url,
+            username=masked_user,
+            has_password=has_pass,
             connection_status=conn_status,
         )
+        if not success and fail_reason:
+            resp += f"\n\n<i>Reason: {fail_reason}</i>"
+        return resp
 
     async def _handle_tms_update(self, session: Any) -> str:
-        session.order_flow_state = "AWAIT_TMS_ID"
+        session.order_flow_state = "AWAIT_TMS_BROKER_ID"
         session.order_draft.clear()
         session.order_flow_updated_at = time.time()
         return (
             "⚙️ <b>UPDATE TMS CREDENTIALS</b>\n"
             "────────────────\n"
-            "Please enter your <b>TMS ID</b> (e.g. 58 or broker client ID):\n\n"
+            "Please enter your <b>Broker ID</b> (e.g. 58, 57, 60):\n\n"
             "<i>Send /cancel to abort.</i>"
         )
 
     async def _handle_tms_clear(self, session: Any) -> str:
         session.clear_tms_credentials()
         return format_tms_account_settings(
-            tms_id=None,
+            broker_id=None,
+            tms_url=None,
             username=None,
             has_password=False,
             connection_status="NOT CONNECTED 🔴",
@@ -481,16 +548,29 @@ class TelegramControlBot:
         """
         Legacy /connect handler for backwards compatibility.
         """
-        if len(cmd.args) < 2:
+        if len(cmd.args) == 2:
+            broker_id = session.broker_id or os.getenv("TMS_BROKER_ID")
+            if not broker_id:
+                return (
+                    "🔐 <b>CONNECT TMS ACCOUNT</b>\n\n"
+                    "Broker ID is required.\n"
+                    "Usage: <code>/tms &lt;BROKER_ID&gt; &lt;USERNAME&gt; &lt;PASSWORD&gt;</code>\n\n"
+                    "<i>Or configure interactively via <b>✏️ UPDATE CREDENTIALS</b> in /tms.</i>"
+                )
+            username = cmd.args[0]
+            raw_password = cmd.args[1]
+        elif len(cmd.args) >= 3:
+            broker_id = cmd.args[0]
+            username = cmd.args[1]
+            raw_password = cmd.args[2]
+        else:
             return (
                 "🔐 <b>CONNECT TMS ACCOUNT</b>\n\n"
-                "Usage: <code>/connect &lt;USERNAME&gt; &lt;PASSWORD&gt;</code>\n\n"
+                "Usage: <code>/tms &lt;BROKER_ID&gt; &lt;USERNAME&gt; &lt;PASSWORD&gt;</code>\n\n"
                 "<i>Note: Passwords are encrypted in memory and never logged or printed.</i>"
             )
 
-        username = cmd.args[0]
-        raw_password = cmd.args[1]
-        session.set_tms_credentials("N/A", username, raw_password)
+        session.set_tms_credentials(broker_id, username, raw_password)
         return await self._handle_tms_test(session)
 
     # -----------------------------------------------------------------
@@ -522,6 +602,7 @@ class TelegramControlBot:
         target: Optional[float] = None,
         stop_loss: Optional[float] = None,
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        order_mode = session.order_draft.get("order_mode", "NORMAL")
         tok = self.confirmation_manager.create_token(
             user_id=session.user_id,
             action=side,
@@ -531,6 +612,7 @@ class TelegramControlBot:
             price=price,
             target=target,
             stop_loss=stop_loss,
+            order_mode=order_mode,
         )
         session.reset_order_flow()
 
@@ -550,7 +632,7 @@ class TelegramControlBot:
             account_id=masked_acc,
             mode=mode_str,
         )
-        markup = get_order_confirmation_keyboard(token_id=tok.token_id, is_live=is_live, side=side)
+        markup = get_order_confirmation_keyboard(token_id=tok.token_id, is_live=is_live, side=side, order_mode=tok.order_mode)
         return f"{review_text}\n\nTo confirm via command: <code>/confirm_order {tok.token_id}</code>", markup
 
     async def _handle_order_entry(
@@ -604,10 +686,10 @@ class TelegramControlBot:
                         except ValueError:
                             pass
 
+            # Attempt to get market price; if unavailable, market likely closed
+            price = await self._get_market_price(symbol)
             if price is None or price <= 0:
-                price = await self._get_market_price(symbol)
-
-            if price is None or price <= 0:
+                # Store draft and prompt for order mode selection (NORMAL or AMO)
                 session.order_flow_state = f"AWAIT_{side}_PRICE"
                 session.order_draft = {
                     "symbol": symbol,
@@ -620,9 +702,9 @@ class TelegramControlBot:
                 formatter_fn = format_buy_order_terminal if side == "BUY" else format_sell_order_terminal
                 text = (
                     f"{formatter_fn(configured=True, symbol=symbol, quantity=qty)}\n\n"
-                    f"Select price mode or enter limit price:"
+                    f"Market is closed. Choose order mode:"
                 )
-                return text, get_order_input_keyboard(side)
+                return text, get_market_closed_mode_keyboard()
 
             return await self._create_order_review(session, side, symbol, qty, price, target, stop_loss)
 
@@ -681,15 +763,24 @@ class TelegramControlBot:
         if text.upper() in ("/CANCEL", "CANCEL"):
             return await self._handle_cancel(session), get_control_hub_keyboard()
 
-        # TMS Credentials Update Step
-        if state == "AWAIT_TMS_ID":
-            session.order_draft["tms_id"] = text
+        # TMS Credentials Update Steps
+        if state in ("AWAIT_TMS_BROKER_ID", "AWAIT_TMS_ID"):
+            broker_input = text.strip()
+            clean_id = normalize_broker_id(broker_input) or broker_input
+            resolved_url = resolve_tms_base_url(broker_id=clean_id)
+            session.order_draft["broker_id"] = clean_id
+            session.order_draft["tms_id"] = clean_id
+            session.order_draft["resolved_url"] = resolved_url
             session.order_flow_state = "AWAIT_TMS_USER"
             session.order_flow_updated_at = time.time()
-            return "Please enter your <b>TMS Username</b> (e.g. kiran@example):", None
+            return (
+                f"Broker Selected: <b>{clean_id}</b>\n"
+                f"TMS URL: <code>{resolved_url}</code>\n\n"
+                f"Please enter your <b>TMS Username</b> (e.g. kiran@example):"
+            ), None
 
         if state == "AWAIT_TMS_USER":
-            session.order_draft["tms_user"] = text
+            session.order_draft["tms_user"] = text.strip()
             session.order_flow_state = "AWAIT_TMS_PASS"
             session.order_flow_updated_at = time.time()
             return (
@@ -698,10 +789,10 @@ class TelegramControlBot:
             ), None
 
         if state == "AWAIT_TMS_PASS":
-            tms_id = session.order_draft.get("tms_id", "")
+            broker_id = session.order_draft.get("broker_id") or session.order_draft.get("tms_id", "")
             tms_user = session.order_draft.get("tms_user", "")
             raw_pass = text
-            session.set_tms_credentials(tms_id, tms_user, raw_pass)
+            session.set_tms_credentials(broker_id, tms_user, raw_pass)
             session.reset_order_flow()
             acc_text = await self._handle_tms_test(session)
             return f"✅ <b>Credentials Saved!</b>\n\n{acc_text}", get_tms_account_keyboard()
@@ -773,6 +864,12 @@ class TelegramControlBot:
         if not tok:
             return "🚫 <b>ORDER CONFIRMATION FAILED</b>\nToken is invalid, expired (60s limit), or belongs to another user."
 
+        # 1. In LIVE Mode, ensure broker is authenticated BEFORE querying limits or validating risk
+        if self.mode == TradingMode.LIVE:
+            authenticated = await self._ensure_broker_authenticated(session)
+            if not authenticated:
+                return "❌ <b>TMS LOGIN FAILED</b>\nTMS session expired or not authenticated. Please login via /tms."
+
         price_evt: Optional[PriceEvent] = None
         free_qty: Optional[float] = None
         collateral: Optional[float] = None
@@ -783,25 +880,64 @@ class TelegramControlBot:
             except Exception:
                 pass
 
+        # 2. Fetch fresh broker account snapshot for Risk Validation
+        snapshot: Optional[AccountSnapshot] = None
         if self.broker:
             try:
-                positions = await self.broker.get_positions(held_only=True)
-                for pos in positions:
-                    p_sym = pos.symbol if hasattr(pos, "symbol") else pos.get("symbol", "")
-                    if p_sym.upper() == tok.symbol.upper():
-                        free_qty = float(pos.free_quantity if hasattr(pos, "free_quantity") else pos.get("free_quantity", 0))
-                        break
-                account_info = await self.broker.get_account()
-                if account_info and hasattr(account_info, "collateral"):
-                    collateral = float(account_info.collateral)
-                elif isinstance(account_info, dict):
-                    collateral = float(account_info.get("collateral", 0.0))
-            except Exception as exc:
-                logger.debug("Non-critical error fetching account/positions for risk check: %s", exc)
+                if hasattr(self.broker, "get_account_snapshot"):
+                    s = await self.broker.get_account_snapshot()
+                    if isinstance(s, AccountSnapshot):
+                        snapshot = s
 
-        # 1. Mandatory Risk Engine Validation
+                if snapshot is None:
+                    acc = await self.broker.get_account() if hasattr(self.broker, "get_account") else None
+                    positions = await self.broker.get_positions(held_only=True) if hasattr(self.broker, "get_positions") else []
+                    tot_col = 0.0
+                    util_col = 0.0
+                    avail_col = 0.0
+                    if acc and not isinstance(acc, tuple):
+                        if getattr(acc, "collateral", None) is not None and isinstance(getattr(acc, "collateral", None), (int, float)):
+                            tot_col = float(acc.collateral)
+                        if getattr(acc, "utilized_collateral", None) is not None and isinstance(getattr(acc, "utilized_collateral", None), (int, float)):
+                            util_col = float(acc.utilized_collateral)
+                        if getattr(acc, "available_collateral", None) is not None and isinstance(getattr(acc, "available_collateral", None), (int, float)):
+                            avail_col = float(acc.available_collateral)
+                        else:
+                            avail_col = tot_col - util_col
+
+                    pos_list = positions if isinstance(positions, list) else []
+                    snapshot = AccountSnapshot(
+                        available_collateral=avail_col,
+                        total_collateral=tot_col,
+                        utilized_collateral=util_col,
+                        holdings=pos_list,
+                        timestamp=time.time(),
+                        authenticated=True,
+                    )
+            except Exception as exc:
+                clean_err = str(exc)
+                if session and hasattr(session, "get_password") and session.get_password():
+                    clean_err = clean_err.replace(session.get_password(), "[REDACTED]")
+                logger.warning("Failed to fetch broker snapshot for risk validation: %s", clean_err)
+                if self.mode == TradingMode.LIVE:
+                    return f"❌ <b>RISK VALIDATION FAILED</b>\nUnable to retrieve TMS account/holdings data: {clean_err}"
+
+        if snapshot:
+            collateral = snapshot.available_collateral
+            free_qty = snapshot.get_free_quantity(tok.symbol)
+        elif self.mode == TradingMode.LIVE:
+            return "❌ <b>RISK VALIDATION FAILED</b>\nUnable to retrieve TMS account/holdings data (Fail-Closed)."
+
+        # In LIVE mode, fail-closed if required limit data is missing
+        if self.mode == TradingMode.LIVE:
+            if tok.side.upper() == "BUY" and collateral is None:
+                return "❌ <b>RISK VALIDATION FAILED</b>\nUnable to retrieve TMS available collateral (Fail-Closed)."
+            if tok.side.upper() == "SELL" and free_qty is None:
+                return "❌ <b>RISK VALIDATION FAILED</b>\nUnable to retrieve TMS free quantity (Fail-Closed)."
+
+        # 3. Mandatory Risk Engine Validation (if execution engine is not present; otherwise execution engine validates)
         side_enum = Side.BUY if tok.side.upper() == "BUY" else Side.SELL
-        if self.risk_engine:
+        if not self.execution_engine and self.risk_engine:
             risk_result = self.risk_engine.validate_order(
                 user_id=user_id,
                 symbol=tok.symbol,
@@ -815,12 +951,7 @@ class TelegramControlBot:
             if not risk_result.passed:
                 return format_order_rejected(risk_result.reason)
 
-        # 2. Live Mode Pre-flight Checks
-        if self.mode == TradingMode.LIVE:
-            if not session.is_authenticated:
-                return "❌ <b>TMS LOGIN FAILED</b>\nTMS session expired or not authenticated. Please login via /tms."
-
-        # 3. Order Dispatch
+        # 4. Order Dispatch
         try:
             if self.execution_engine:
                 record = await self.execution_engine.execute_manual_order(
@@ -834,6 +965,12 @@ class TelegramControlBot:
                     available_collateral=collateral,
                 )
                 if record.state in (ExecutionOrderState.SUBMITTED, ExecutionOrderState.ACCEPTED, ExecutionOrderState.FILLED):
+                    # Refresh snapshot after successful live order submission
+                    if self.mode == TradingMode.LIVE and self.broker and hasattr(self.broker, "get_account_snapshot"):
+                        try:
+                            await self.broker.get_account_snapshot()
+                        except Exception as exc:
+                            logger.debug("Failed to post-order refresh snapshot: %s", exc)
                     await self.notifier.on_order_submitted(
                         record.exchange_order_id or "ORD-1", tok.symbol, tok.side, tok.quantity, tok.price
                     )
@@ -860,6 +997,11 @@ class TelegramControlBot:
                     price=tok.price,
                 )
                 if res.submitted:
+                    if self.mode == TradingMode.LIVE and hasattr(self.broker, "get_account_snapshot"):
+                        try:
+                            await self.broker.get_account_snapshot()
+                        except Exception as exc:
+                            logger.debug("Failed to post-order refresh snapshot: %s", exc)
                     await self.notifier.on_order_submitted(
                         res.exchange_order_id or "ORD-1", tok.symbol, tok.side, tok.quantity, tok.price
                     )
@@ -894,66 +1036,442 @@ class TelegramControlBot:
     # Information & Report Handlers
     # -----------------------------------------------------------------
 
+    async def _ensure_broker_authenticated(self, session: Optional[Any] = None) -> bool:
+        """
+        Verify that broker is authenticated or attempt auto-authentication in LIVE mode.
+        """
+        if not self.broker:
+            return False
+
+        if self.mode == TradingMode.PAPER:
+            return True
+
+        if hasattr(self.broker, "is_authenticated"):
+            try:
+                auth_attr = self.broker.is_authenticated
+                if callable(auth_attr):
+                    res = auth_attr()
+                    if asyncio.iscoroutine(res):
+                        if await res:
+                            return True
+                    elif res:
+                        return True
+                elif bool(auth_attr):
+                    return True
+            except Exception as exc:
+                logger.debug("Error checking broker auth state: %s", exc)
+
+        if session and session.has_credentials():
+            username = session.tms_username or session.tms_user_id
+            pwd = session.get_password()
+            broker_id = session.broker_id or session.tms_id
+            resolved_url = session.tms_url
+            if not resolved_url and broker_id:
+                try:
+                    resolved_url = resolve_tms_base_url(broker_id=broker_id)
+                except BrokerConfigurationError:
+                    resolved_url = None
+
+            if resolved_url and hasattr(self.broker, "client") and hasattr(self.broker.client, "base"):
+                self.broker.client.base = resolved_url.rstrip("/")
+            if resolved_url and hasattr(self.broker, "base_url"):
+                self.broker.base_url = resolved_url.rstrip("/")
+
+            try:
+                acc = await self.broker.authenticate(username, pwd)
+                if acc is not None:
+                    session.is_authenticated = True
+                    return True
+            except Exception as exc:
+                clean_err = str(exc)
+                if pwd in clean_err:
+                    clean_err = clean_err.replace(pwd, "[REDACTED]")
+                logger.warning("Auto-authentication with TMS failed: %s", clean_err)
+                return False
+
+        return False
+
     async def _handle_portfolio(self, session: Any) -> str:
         cash = 0.0
+        holdings_val = 0.0
         portfolio_val = 0.0
         todays_pnl = 0.0
+        total_cost = 0.0
         holdings: List[Dict[str, Any]] = []
         is_stale = False
+        mode_str = self.mode.value
+        is_live = (self.mode == TradingMode.LIVE)
 
-        if self.broker:
+        if is_live:
+            authenticated = await self._ensure_broker_authenticated(session)
+            if not authenticated:
+                return format_portfolio_view(
+                    cash=0.0,
+                    portfolio_val=0.0,
+                    todays_pnl=0.0,
+                    holdings=[],
+                    mode=mode_str,
+                    error_message="TMS is not connected or authenticated. Please login via /tms or check credentials.",
+                )
+
+            # 1. Retrieve account snapshot from broker (collateral & holdings)
             try:
-                acc = await self.broker.get_account()
-                if acc:
-                    if hasattr(acc, "available_collateral"):
-                        cash = float(acc.available_collateral or acc.collateral or 0.0)
-                    elif isinstance(acc, dict):
-                        cash = float(acc.get("available_collateral") or acc.get("collateral") or 0.0)
+                snap_used = False
+                if hasattr(self.broker, "get_account_snapshot"):
+                    snap = await self.broker.get_account_snapshot()
+                    if isinstance(snap, AccountSnapshot):
+                        cash = float(snap.available_collateral)
+                        raw_h = snap.holdings
+                        snap_used = True
 
-                raw_h = await self.broker.get_positions(held_only=True)
-                for h in raw_h:
-                    h_dict = h if isinstance(h, dict) else h.__dict__
-                    sym = h_dict.get("symbol", "")
-                    qty = h_dict.get("total_quantity", 0)
-                    avg = h_dict.get("avg_cost", 0.0) or 0.0
-                    ltp = avg
-                    if self.market_provider and self.market_provider.cache:
+                if not snap_used:
+                    acc = await self.broker.get_account() if hasattr(self.broker, "get_account") else None
+                    if acc and not isinstance(acc, tuple):
+                        if getattr(acc, "available_collateral", None) is not None and isinstance(getattr(acc, "available_collateral", None), (int, float)):
+                            cash = float(acc.available_collateral)
+                        elif getattr(acc, "collateral", None) is not None and isinstance(getattr(acc, "collateral", None), (int, float)):
+                            cash = float(acc.collateral)
+                        elif isinstance(acc, dict):
+                            cash = float(acc.get("available_collateral") or acc.get("collateral") or 0.0)
+                    raw_pos = await self.broker.get_positions(held_only=True) if hasattr(self.broker, "get_positions") else []
+                    raw_h = raw_pos if isinstance(raw_pos, list) else []
+            except Exception as exc:
+                clean_err = str(exc)
+                if session and hasattr(session, "get_password") and session.get_password():
+                    clean_err = clean_err.replace(session.get_password(), "[REDACTED]")
+                logger.warning("Failed to fetch TMS snapshot for LIVE portfolio: %s", clean_err)
+                return format_portfolio_view(
+                    cash=cash,
+                    portfolio_val=cash,
+                    todays_pnl=0.0,
+                    holdings=[],
+                    mode=mode_str,
+                    error_message=f"TMS API error retrieving holdings: {clean_err}",
+                )
+
+            # In LIVE mode, NEVER fallback to paper db or local mock data!
+            for h in (raw_h or []):
+                sym = h.symbol if hasattr(h, "symbol") else h.get("symbol", "")
+                qty = float(h.total_quantity if hasattr(h, "total_quantity") else h.get("total_quantity", 0.0))
+                free = float(h.free_quantity if hasattr(h, "free_quantity") else h.get("free_quantity", qty))
+                
+                avg = 0.0
+                if hasattr(h, "avg_cost") and h.avg_cost > 0:
+                    avg = float(h.avg_cost)
+                elif isinstance(h, dict):
+                    avg = float(h.get("avg_cost") or h.get("wacc") or h.get("averageCost") or h.get("rate") or 0.0)
+                elif hasattr(h, "raw") and isinstance(h.raw, dict):
+                    for k in ("wacc", "averageCost", "avgCost", "avg_cost", "rate", "purchasePrice", "costPrice"):
+                        v = h.raw.get(k)
+                        if v is not None:
+                            try:
+                                vf = float(v)
+                                if vf > 0:
+                                    avg = vf
+                                    break
+                            except (ValueError, TypeError):
+                                pass
+
+                # Fetch fresh LTP from market provider cache or broker
+                ltp = 0.0
+                if self.market_provider and self.market_provider.cache:
+                    if hasattr(self.market_provider.cache, "get_ltp"):
                         c_ltp = self.market_provider.cache.get_ltp(sym)
                         if c_ltp and c_ltp > 0:
-                            ltp = c_ltp
-                    h_dict["ltp"] = ltp
-                    h_dict["pnl"] = (ltp - avg) * qty if avg > 0 else 0.0
-                    holdings.append(h_dict)
-                    portfolio_val += qty * ltp
-                    todays_pnl += h_dict["pnl"]
-                portfolio_val += cash
-            except Exception as exc:
-                logger.warning("Failed to fetch portfolio data: %s", exc)
+                            ltp = float(c_ltp)
+                    elif hasattr(self.market_provider.cache, "get"):
+                        evt = self.market_provider.cache.get(sym)
+                        if evt and hasattr(evt, "price") and evt.price and evt.price > 0:
+                            ltp = float(evt.price)
 
-        if not holdings and self.db_writer:
-            try:
-                holdings = await self.db_writer.get_all_positions()
-            except Exception:
-                pass
+                if ltp <= 0 and hasattr(self.broker, "get_ltp"):
+                    try:
+                        b_ltp = await self.broker.get_ltp(sym)
+                        if b_ltp and b_ltp > 0:
+                            ltp = float(b_ltp)
+                    except Exception:
+                        pass
 
-        return format_portfolio_view(
-            cash=cash,
-            portfolio_val=portfolio_val,
-            todays_pnl=todays_pnl,
-            holdings=holdings,
-            is_stale=is_stale,
-        )
+                if ltp <= 0 and hasattr(h, "ltp") and h.ltp is not None:
+                    ltp = float(h.ltp)
+
+                if ltp <= 0 and avg > 0:
+                    ltp = avg
+
+                mkt_val = qty * ltp
+                holdings_val += mkt_val
+
+                pnl = 0.0
+                if avg > 0 and ltp > 0:
+                    pnl = (ltp - avg) * qty
+                    todays_pnl += pnl
+                    total_cost += avg * qty
+
+                holdings.append({
+                    "symbol": sym,
+                    "total_quantity": qty,
+                    "free_quantity": free,
+                    "avg_cost": avg,
+                    "ltp": ltp,
+                    "value": mkt_val,
+                    "pnl": pnl,
+                })
+
+            portfolio_val = holdings_val + cash
+            has_pnl = total_cost > 0
+            pnl_pct = (todays_pnl / total_cost * 100.0) if has_pnl else 0.0
+
+            return format_portfolio_view(
+                cash=cash,
+                portfolio_val=portfolio_val,
+                todays_pnl=todays_pnl,
+                holdings=holdings,
+                is_stale=is_stale,
+                mode=mode_str,
+                has_pnl=has_pnl,
+                pnl_pct=pnl_pct,
+                holdings_val=holdings_val,
+            )
+
+        else:
+            # PAPER mode: uses PaperBroker and local simulated data
+            if self.broker:
+                try:
+                    acc = await self.broker.get_account()
+                    if acc:
+                        if hasattr(acc, "available_collateral") and acc.available_collateral is not None:
+                            cash = float(acc.available_collateral)
+                        elif hasattr(acc, "collateral") and acc.collateral is not None:
+                            cash = float(acc.collateral)
+                        elif isinstance(acc, dict):
+                            cash = float(acc.get("available_collateral") or acc.get("collateral") or 0.0)
+
+                    raw_h = await self.broker.get_positions(held_only=True)
+                    for h in raw_h:
+                        h_dict = h if isinstance(h, dict) else h.__dict__.copy()
+                        sym = h_dict.get("symbol", "")
+                        qty = float(h_dict.get("total_quantity", 0.0))
+                        free = float(h_dict.get("free_quantity", qty))
+                        avg = float(h_dict.get("avg_cost", 0.0) or 0.0)
+                        ltp = avg
+                        if self.market_provider and self.market_provider.cache:
+                            if hasattr(self.market_provider.cache, "get_ltp"):
+                                c_ltp = self.market_provider.cache.get_ltp(sym)
+                                if c_ltp and c_ltp > 0:
+                                    ltp = float(c_ltp)
+                            elif hasattr(self.market_provider.cache, "get"):
+                                evt = self.market_provider.cache.get(sym)
+                                if evt and hasattr(evt, "price") and evt.price and evt.price > 0:
+                                    ltp = float(evt.price)
+                        if ltp <= 0 and hasattr(self.broker, "get_ltp"):
+                            try:
+                                b_ltp = await self.broker.get_ltp(sym)
+                                if b_ltp and b_ltp > 0:
+                                    ltp = float(b_ltp)
+                            except Exception:
+                                pass
+                        
+                        mkt_val = qty * ltp
+                        holdings_val += mkt_val
+                        pnl = (ltp - avg) * qty if avg > 0 else 0.0
+                        todays_pnl += pnl
+                        if avg > 0:
+                            total_cost += avg * qty
+
+                        h_dict["free_quantity"] = free
+                        h_dict["avg_cost"] = avg
+                        h_dict["ltp"] = ltp
+                        h_dict["value"] = mkt_val
+                        h_dict["pnl"] = pnl
+                        holdings.append(h_dict)
+                except Exception as exc:
+                    logger.warning("Failed to fetch paper portfolio data: %s", exc)
+
+            if not holdings and self.db_writer:
+                try:
+                    db_positions = await self.db_writer.get_all_positions()
+                    for h in db_positions:
+                        sym = h.get("symbol", "")
+                        qty = float(h.get("total_quantity", 0.0))
+                        avg = float(h.get("avg_cost", 0.0) or 0.0)
+                        ltp = avg
+                        if self.market_provider and self.market_provider.cache:
+                            if hasattr(self.market_provider.cache, "get_ltp"):
+                                c_ltp = self.market_provider.cache.get_ltp(sym)
+                                if c_ltp and c_ltp > 0:
+                                    ltp = float(c_ltp)
+                            elif hasattr(self.market_provider.cache, "get"):
+                                evt = self.market_provider.cache.get(sym)
+                                if evt and hasattr(evt, "price") and evt.price and evt.price > 0:
+                                    ltp = float(evt.price)
+                        mkt_val = qty * ltp
+                        holdings_val += mkt_val
+                        pnl = (ltp - avg) * qty if avg > 0 else 0.0
+                        todays_pnl += pnl
+                        if avg > 0:
+                            total_cost += avg * qty
+                        h["ltp"] = ltp
+                        h["value"] = mkt_val
+                        h["pnl"] = pnl
+                        holdings.append(h)
+                except Exception:
+                    pass
+
+            portfolio_val = holdings_val + cash
+            has_pnl = total_cost > 0
+            pnl_pct = (todays_pnl / total_cost * 100.0) if has_pnl else 0.0
+
+            return format_portfolio_view(
+                cash=cash,
+                portfolio_val=portfolio_val,
+                todays_pnl=todays_pnl,
+                holdings=holdings,
+                is_stale=is_stale,
+                mode="PAPER",
+                has_pnl=has_pnl,
+                pnl_pct=pnl_pct,
+                holdings_val=holdings_val,
+            )
 
     async def _handle_holdings(self, session: Any) -> str:
         holdings: List[Dict[str, Any]] = []
-        if self.broker:
-            try:
-                raw_h = await self.broker.get_positions(held_only=True)
-                holdings = [h if isinstance(h, dict) else h.__dict__ for h in raw_h]
-            except Exception as exc:
-                logger.warning("Failed to fetch holdings: %s", exc)
+        mode_str = self.mode.value
+        is_live = (self.mode == TradingMode.LIVE)
 
-        return format_holdings_list(holdings)
+        if is_live:
+            authenticated = await self._ensure_broker_authenticated(session)
+            if not authenticated:
+                return format_holdings_list(
+                    holdings=[],
+                    mode=mode_str,
+                    error_message="TMS is not connected or authenticated. Please login via /tms or check credentials.",
+                )
+
+            try:
+                snap_used = False
+                if hasattr(self.broker, "get_account_snapshot"):
+                    snap = await self.broker.get_account_snapshot()
+                    if isinstance(snap, AccountSnapshot):
+                        raw_h = snap.holdings
+                        snap_used = True
+
+                if not snap_used:
+                    raw_pos = await self.broker.get_positions(held_only=True) if hasattr(self.broker, "get_positions") else []
+                    raw_h = raw_pos if isinstance(raw_pos, list) else []
+            except Exception as exc:
+                clean_err = str(exc)
+                if session and hasattr(session, "get_password") and session.get_password():
+                    clean_err = clean_err.replace(session.get_password(), "[REDACTED]")
+                logger.warning("Failed to fetch TMS holdings: %s", clean_err)
+                return format_holdings_list(
+                    holdings=[],
+                    mode=mode_str,
+                    error_message=f"TMS API error retrieving holdings: {clean_err}",
+                )
+
+            for h in (raw_h or []):
+                sym = h.symbol if hasattr(h, "symbol") else h.get("symbol", "")
+                qty = float(h.total_quantity if hasattr(h, "total_quantity") else h.get("total_quantity", 0.0))
+                free = float(h.free_quantity if hasattr(h, "free_quantity") else h.get("free_quantity", qty))
+                
+                avg = 0.0
+                if hasattr(h, "avg_cost") and h.avg_cost > 0:
+                    avg = float(h.avg_cost)
+                elif isinstance(h, dict):
+                    avg = float(h.get("avg_cost") or h.get("wacc") or h.get("averageCost") or h.get("rate") or 0.0)
+                elif hasattr(h, "raw") and isinstance(h.raw, dict):
+                    for k in ("wacc", "averageCost", "avgCost", "avg_cost", "rate", "purchasePrice", "costPrice"):
+                        v = h.raw.get(k)
+                        if v is not None:
+                            try:
+                                vf = float(v)
+                                if vf > 0:
+                                    avg = vf
+                                    break
+                            except (ValueError, TypeError):
+                                pass
+
+                ltp = 0.0
+                if self.market_provider and self.market_provider.cache:
+                    if hasattr(self.market_provider.cache, "get_ltp"):
+                        c_ltp = self.market_provider.cache.get_ltp(sym)
+                        if c_ltp and c_ltp > 0:
+                            ltp = float(c_ltp)
+                    elif hasattr(self.market_provider.cache, "get"):
+                        evt = self.market_provider.cache.get(sym)
+                        if evt and hasattr(evt, "price") and evt.price and evt.price > 0:
+                            ltp = float(evt.price)
+
+                if ltp <= 0 and hasattr(self.broker, "get_ltp"):
+                    try:
+                        b_ltp = await self.broker.get_ltp(sym)
+                        if b_ltp and b_ltp > 0:
+                            ltp = float(b_ltp)
+                    except Exception:
+                        pass
+
+                if ltp <= 0 and hasattr(h, "ltp") and h.ltp is not None:
+                    ltp = float(h.ltp)
+
+                if ltp <= 0 and avg > 0:
+                    ltp = avg
+
+                mkt_val = qty * ltp
+                pnl = (ltp - avg) * qty if avg > 0 and ltp > 0 else 0.0
+
+                holdings.append({
+                    "symbol": sym,
+                    "total_quantity": qty,
+                    "free_quantity": free,
+                    "avg_cost": avg,
+                    "ltp": ltp,
+                    "value": mkt_val,
+                    "pnl": pnl,
+                })
+
+            return format_holdings_list(holdings, mode=mode_str)
+
+        else:
+            if self.broker:
+                try:
+                    raw_h = await self.broker.get_positions(held_only=True)
+                    for h in raw_h:
+                        h_dict = h if isinstance(h, dict) else h.__dict__.copy()
+                        sym = h_dict.get("symbol", "")
+                        qty = float(h_dict.get("total_quantity", 0.0))
+                        free = float(h_dict.get("free_quantity", qty))
+                        avg = float(h_dict.get("avg_cost", 0.0) or 0.0)
+                        ltp = avg
+                        if self.market_provider and self.market_provider.cache:
+                            if hasattr(self.market_provider.cache, "get_ltp"):
+                                c_ltp = self.market_provider.cache.get_ltp(sym)
+                                if c_ltp and c_ltp > 0:
+                                    ltp = float(c_ltp)
+                            elif hasattr(self.market_provider.cache, "get"):
+                                evt = self.market_provider.cache.get(sym)
+                                if evt and hasattr(evt, "price") and evt.price and evt.price > 0:
+                                    ltp = float(evt.price)
+                        if ltp <= 0 and hasattr(self.broker, "get_ltp"):
+                            try:
+                                b_ltp = await self.broker.get_ltp(sym)
+                                if b_ltp and b_ltp > 0:
+                                    ltp = float(b_ltp)
+                            except Exception:
+                                pass
+                        
+                        mkt_val = qty * ltp
+                        pnl = (ltp - avg) * qty if avg > 0 else 0.0
+
+                        h_dict["free_quantity"] = free
+                        h_dict["avg_cost"] = avg
+                        h_dict["ltp"] = ltp
+                        h_dict["value"] = mkt_val
+                        h_dict["pnl"] = pnl
+                        holdings.append(h_dict)
+                except Exception as exc:
+                    logger.warning("Failed to fetch holdings: %s", exc)
+
+            return format_holdings_list(holdings, mode="PAPER")
 
     async def _handle_market(self) -> str:
         if self.market_provider:

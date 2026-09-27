@@ -59,6 +59,7 @@ class ExecutionRecord:
     reconciliation_required: bool = False
     message: Optional[str] = None
     broker_response: Optional[Dict[str, Any]] = None
+    order_mode: str = "NORMAL"
     timestamp_ns: int = field(default_factory=time.perf_counter_ns)
 
     @property

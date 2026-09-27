@@ -35,6 +35,7 @@ from nepse_tms.errors import (
 )
 from nepse_tms.models import (
     Account,
+    AccountSnapshot,
     Holding,
     LatencyMetrics,
     Order,
@@ -82,6 +83,25 @@ class Broker(ABC):
     def get_account(self) -> Account:
         """Fetch account identity and collateral limits."""
 
+    def get_account_snapshot(self) -> AccountSnapshot:
+        """Fetch fresh account collateral and holdings snapshot."""
+        acc = self.get_account()
+        holdings = self.get_positions(held_only=True)
+        tot_col = float(acc.collateral or 0.0) if acc else 0.0
+        util_col = float(acc.utilized_collateral or 0.0) if acc else 0.0
+        avail_col = float(acc.available_collateral if acc and acc.available_collateral is not None else tot_col)
+        return AccountSnapshot(
+            available_collateral=avail_col,
+            total_collateral=tot_col,
+            utilized_collateral=util_col,
+            holdings=holdings or [],
+            timestamp=time.time(),
+            authenticated=self.is_authenticated(),
+            display_name=getattr(acc, "display_name", None),
+            client_id=getattr(acc, "client_id", None),
+            raw=getattr(acc, "raw", {}),
+        )
+
     @abstractmethod
     def get_positions(self, *, held_only: bool = True) -> list[Holding]:
         """Fetch depository holdings."""
@@ -117,8 +137,9 @@ class Broker(ABC):
         dry_run: bool = False,
         allow_crossing: bool = True,
         check_band: bool = True,
+        order_mode: str = "NORMAL",
     ) -> OrderResult:
-        """Validate and place a limit order."""
+        """Validate and place a limit order (NORMAL or AMO)."""
 
     @abstractmethod
     def cancel_order(self, exchange_order_id: str) -> bool:
@@ -211,6 +232,24 @@ class TmsBroker(Broker):
         except httpx.NetworkError as exc:
             raise BrokerConnectionError(f"Network failure querying account: {exc}") from exc
 
+    def get_account_snapshot(self) -> AccountSnapshot:
+        acc = self.get_account()
+        holdings = self.get_positions(held_only=True)
+        tot_col = float(acc.collateral or 0.0)
+        util_col = float(acc.utilized_collateral or 0.0)
+        avail_col = float(acc.available_collateral if acc.available_collateral is not None else tot_col)
+        return AccountSnapshot(
+            available_collateral=avail_col,
+            total_collateral=tot_col,
+            utilized_collateral=util_col,
+            holdings=holdings,
+            timestamp=time.time(),
+            authenticated=self.is_authenticated(),
+            display_name=acc.display_name,
+            client_id=acc.client_id,
+            raw=getattr(acc, "raw", {}),
+        )
+
     def get_positions(self, *, held_only: bool = True) -> list[Holding]:
         try:
             return self.client.holdings(held_only=held_only)
@@ -285,21 +324,12 @@ class TmsBroker(Broker):
         dry_run: bool = False,
         allow_crossing: bool = True,
         check_band: bool = True,
+        order_mode: str = "NORMAL",
     ) -> OrderResult:
         """
-        Validate and submit a limit order to the TMS broker.
-        
-        Performs comprehensive pre-trade validation:
-        1. Exact symbol verification
-        2. Quantity checks (positive, board lot, max quantity)
-        3. Price band & tick size checks
-        4. Free holdings check on SELL orders
-        5. Market crossing check when allow_crossing=False
-        
-        Safety Guarantee:
-        If a timeout or network disconnect occurs after the request is dispatched,
-        an `UnknownOrderStateError` is raised rather than assuming the order failed.
+        Validate and submit a limit order (NORMAL or AMO) to the TMS broker.
         """
+        is_amo = str(order_mode).upper() == "AMO"
         try:
             parsed_side = Side.parse(side)
         except ValueError as exc:
@@ -309,11 +339,120 @@ class TmsBroker(Broker):
             raise InvalidQuantityError(
                 "quantity must be positive", problems=["quantity <= 0"]
             )
+        if price <= 0:
+            raise InvalidPriceError("price must be positive", problems=["price <= 0"])
 
         sec = self.get_security(symbol)
+
+        if is_amo:
+            problems: list[str] = []
+            if sec.tick_size and sec.tick_size > 0:
+                if abs(round(price / sec.tick_size) * sec.tick_size - price) > 1e-9:
+                    problems.append(f"price {price} is not on the {sec.tick_size} tick")
+            if sec.dpr_low and sec.dpr_high and sec.dpr_low > 0 and sec.dpr_high >= sec.dpr_low:
+                if not (sec.dpr_low <= price <= sec.dpr_high):
+                    problems.append(
+                        f"price {price} is outside the daily price range {sec.dpr_low:.2f}-{sec.dpr_high:.2f}"
+                    )
+            if sec.board_lot and quantity % sec.board_lot != 0:
+                problems.append(f"quantity must be a multiple of {sec.board_lot}")
+            if sec.max_quantity and quantity > sec.max_quantity:
+                problems.append(f"quantity exceeds the maximum {sec.max_quantity}")
+
+            if parsed_side is Side.SELL:
+                free = self.get_free_quantity(sec.symbol)
+                if quantity > free:
+                    problems.append(
+                        f"only {free:.0f} free {sec.symbol} available to sell"
+                    )
+
+            if problems:
+                if any("free" in p for p in problems):
+                    raise InsufficientQuantityError(
+                        f"AMO {parsed_side} {quantity} {sec.symbol} @ {price} rejected: " + "; ".join(problems),
+                        problems=problems,
+                    )
+                if any("quantity" in p for p in problems):
+                    raise InvalidQuantityError(
+                        f"AMO {parsed_side} {quantity} {sec.symbol} @ {price} rejected: " + "; ".join(problems),
+                        problems=problems,
+                    )
+                if any("price" in p or "tick" in p or "range" in p for p in problems):
+                    raise InvalidPriceError(
+                        f"AMO {parsed_side} {quantity} {sec.symbol} @ {price} rejected: " + "; ".join(problems),
+                        problems=problems,
+                    )
+                raise OrderRejected(
+                    f"AMO {parsed_side} {quantity} {sec.symbol} @ {price} rejected: " + "; ".join(problems),
+                    problems=problems,
+                )
+
+            payload = self.client.build_amo_order(sec, parsed_side, quantity, price)
+
+            if dry_run:
+                return OrderResult(
+                    submitted=False,
+                    side=parsed_side,
+                    symbol=sec.symbol,
+                    quantity=quantity,
+                    price=price,
+                    band=None,
+                    dry_run=True,
+                    message="validated; dry-run mode (not submitted)",
+                    payload=payload,
+                    order_mode="AMO",
+                )
+
+            try:
+                response = self.client.request("POST", "/tmsapi/orderApi/after-market-order", json=payload)
+            except (httpx.TimeoutException, httpx.ConnectTimeout) as exc:
+                raise UnknownOrderStateError(
+                    f"AMO submission timed out while waiting for TMS response for {parsed_side} {quantity} {sec.symbol} @ {price}. "
+                    "The order state is UNCERTAIN and may have reached the exchange. Run reconcile() to confirm.",
+                    symbol=sec.symbol,
+                    side=parsed_side,
+                    quantity=quantity,
+                    price=price,
+                    payload=payload,
+                    original_error=exc,
+                ) from exc
+            except (httpx.NetworkError, httpx.ConnectError) as exc:
+                raise UnknownOrderStateError(
+                    f"Network error during AMO submission for {parsed_side} {quantity} {sec.symbol} @ {price}. "
+                    "The order state is UNCERTAIN and may have reached the exchange. Run reconcile() to confirm.",
+                    symbol=sec.symbol,
+                    side=parsed_side,
+                    quantity=quantity,
+                    price=price,
+                    payload=payload,
+                    original_error=exc,
+                ) from exc
+
+            try:
+                body = response.json()
+                ok = response.status_code == 200 and str(body.get("status")) == "200"
+                message = body.get("message")
+                order_id = str(body.get("data")) if body.get("data") is not None else None
+            except Exception:
+                ok, message, order_id = False, response.text[:300], None
+
+            return OrderResult(
+                submitted=ok,
+                side=parsed_side,
+                symbol=sec.symbol,
+                quantity=quantity,
+                price=price,
+                band=None,
+                message=message,
+                payload=payload,
+                exchange_order_id=order_id,
+                order_mode="AMO",
+            )
+
+        # NORMAL order path
         band = self.get_price_band(sec.symbol) if check_band else None
 
-        problems: list[str] = []
+        problems = []
 
         # Quantity validation
         if sec.board_lot and quantity % sec.board_lot != 0:
@@ -385,6 +524,7 @@ class TmsBroker(Broker):
                 dry_run=True,
                 message="validated; dry-run mode (not submitted)",
                 payload=payload,
+                order_mode="NORMAL",
             )
 
         # Submit order with critical timeout / unknown state protection
@@ -429,6 +569,7 @@ class TmsBroker(Broker):
             band=band,
             message=message,
             payload=payload,
+            order_mode="NORMAL",
         )
 
     def cancel_order(self, exchange_order_id: str) -> bool:
@@ -527,6 +668,26 @@ class AsyncBroker(ABC):
     async def get_account(self) -> Account:
         """Fetch account identity and collateral limits."""
 
+    async def get_account_snapshot(self) -> AccountSnapshot:
+        """Fetch fresh account collateral and holdings snapshot."""
+        acc = await self.get_account()
+        holdings = await self.get_positions(held_only=True)
+        tot_col = float(acc.collateral or 0.0) if acc else 0.0
+        util_col = float(acc.utilized_collateral or 0.0) if acc else 0.0
+        avail_col = float(acc.available_collateral if acc and acc.available_collateral is not None else tot_col)
+        is_auth = await self.is_authenticated()
+        return AccountSnapshot(
+            available_collateral=avail_col,
+            total_collateral=tot_col,
+            utilized_collateral=util_col,
+            holdings=holdings or [],
+            timestamp=time.time(),
+            authenticated=is_auth,
+            display_name=getattr(acc, "display_name", None),
+            client_id=getattr(acc, "client_id", None),
+            raw=getattr(acc, "raw", {}),
+        )
+
     @abstractmethod
     async def get_positions(self, *, held_only: bool = True) -> list[Holding]:
         """Fetch depository holdings."""
@@ -562,8 +723,9 @@ class AsyncBroker(ABC):
         dry_run: bool = False,
         allow_crossing: bool = True,
         check_band: bool = True,
+        order_mode: str = "NORMAL",
     ) -> OrderResult:
-        """Validate and place a limit order."""
+        """Validate and place a limit order (NORMAL or AMO)."""
 
     @abstractmethod
     async def cancel_order(self, exchange_order_id: str) -> bool:
@@ -599,7 +761,7 @@ class TmsAsyncBroker(AsyncBroker):
             self.base_url, timeout=timeout, transport=transport
         )
 
-    # ------------------------------------------------------------- Session / Auth
+    # ------------------------------------------------------------ Session / Auth
 
     async def authenticate(
         self,
@@ -655,6 +817,25 @@ class TmsAsyncBroker(AsyncBroker):
             raise BrokerTimeoutError(f"Account query timed out: {exc}") from exc
         except httpx.NetworkError as exc:
             raise BrokerConnectionError(f"Network failure querying account: {exc}") from exc
+
+    async def get_account_snapshot(self) -> AccountSnapshot:
+        acc = await self.get_account()
+        holdings = await self.get_positions(held_only=True)
+        tot_col = float(acc.collateral or 0.0)
+        util_col = float(acc.utilized_collateral or 0.0)
+        avail_col = float(acc.available_collateral if acc.available_collateral is not None else tot_col)
+        is_auth = await self.is_authenticated()
+        return AccountSnapshot(
+            available_collateral=avail_col,
+            total_collateral=tot_col,
+            utilized_collateral=util_col,
+            holdings=holdings,
+            timestamp=time.time(),
+            authenticated=is_auth,
+            display_name=acc.display_name,
+            client_id=acc.client_id,
+            raw=getattr(acc, "raw", {}),
+        )
 
     async def get_positions(self, *, held_only: bool = True) -> list[Holding]:
         try:
@@ -730,8 +911,10 @@ class TmsAsyncBroker(AsyncBroker):
         dry_run: bool = False,
         allow_crossing: bool = True,
         check_band: bool = True,
+        order_mode: str = "NORMAL",
     ) -> OrderResult:
         t0 = time.perf_counter_ns()
+        is_amo = str(order_mode).upper() == "AMO"
         try:
             parsed_side = Side.parse(side)
         except ValueError as exc:
@@ -741,11 +924,127 @@ class TmsAsyncBroker(AsyncBroker):
             raise InvalidQuantityError(
                 "quantity must be positive", problems=["quantity <= 0"]
             )
+        if price <= 0:
+            raise InvalidPriceError("price must be positive", problems=["price <= 0"])
 
         sec = await self.get_security(symbol)
+
+        if is_amo:
+            problems: list[str] = []
+            if sec.tick_size and sec.tick_size > 0:
+                if abs(round(price / sec.tick_size) * sec.tick_size - price) > 1e-9:
+                    problems.append(f"price {price} is not on the {sec.tick_size} tick")
+            if sec.dpr_low and sec.dpr_high and sec.dpr_low > 0 and sec.dpr_high >= sec.dpr_low:
+                if not (sec.dpr_low <= price <= sec.dpr_high):
+                    problems.append(
+                        f"price {price} is outside the daily price range {sec.dpr_low:.2f}-{sec.dpr_high:.2f}"
+                    )
+            if sec.board_lot and quantity % sec.board_lot != 0:
+                problems.append(f"quantity must be a multiple of {sec.board_lot}")
+            if sec.max_quantity and quantity > sec.max_quantity:
+                problems.append(f"quantity exceeds the maximum {sec.max_quantity}")
+
+            if parsed_side is Side.SELL:
+                free = await self.get_free_quantity(sec.symbol)
+                if quantity > free:
+                    problems.append(
+                        f"only {free:.0f} free {sec.symbol} available to sell"
+                    )
+
+            if problems:
+                if any("free" in p for p in problems):
+                    raise InsufficientQuantityError(
+                        f"AMO {parsed_side} {quantity} {sec.symbol} @ {price} rejected: " + "; ".join(problems),
+                        problems=problems,
+                    )
+                if any("quantity" in p for p in problems):
+                    raise InvalidQuantityError(
+                        f"AMO {parsed_side} {quantity} {sec.symbol} @ {price} rejected: " + "; ".join(problems),
+                        problems=problems,
+                    )
+                if any("price" in p or "tick" in p or "range" in p for p in problems):
+                    raise InvalidPriceError(
+                        f"AMO {parsed_side} {quantity} {sec.symbol} @ {price} rejected: " + "; ".join(problems),
+                        problems=problems,
+                    )
+                raise OrderRejected(
+                    f"AMO {parsed_side} {quantity} {sec.symbol} @ {price} rejected: " + "; ".join(problems),
+                    problems=problems,
+                )
+
+            payload = self.client.build_amo_order(sec, parsed_side, quantity, price)
+            t1 = time.perf_counter_ns()
+
+            if dry_run:
+                t2 = time.perf_counter_ns()
+                latency = LatencyMetrics(t0_prep_start_ns=t0, t1_send_start_ns=t1, t2_recv_done_ns=t2)
+                return OrderResult(
+                    submitted=False,
+                    side=parsed_side,
+                    symbol=sec.symbol,
+                    quantity=quantity,
+                    price=price,
+                    band=None,
+                    dry_run=True,
+                    message="validated; dry-run mode (not submitted)",
+                    payload=payload,
+                    latency=latency,
+                    order_mode="AMO",
+                )
+
+            try:
+                response = await self.client.request("POST", "/tmsapi/orderApi/after-market-order", json=payload)
+                t2 = time.perf_counter_ns()
+            except (httpx.TimeoutException, httpx.ConnectTimeout) as exc:
+                raise UnknownOrderStateError(
+                    f"AMO submission timed out while waiting for TMS response for {parsed_side} {quantity} {sec.symbol} @ {price}. "
+                    "The order state is UNCERTAIN and may have reached the exchange. Run reconcile() to confirm.",
+                    symbol=sec.symbol,
+                    side=parsed_side,
+                    quantity=quantity,
+                    price=price,
+                    payload=payload,
+                    original_error=exc,
+                ) from exc
+            except (httpx.NetworkError, httpx.ConnectError) as exc:
+                raise UnknownOrderStateError(
+                    f"Network error during AMO submission for {parsed_side} {quantity} {sec.symbol} @ {price}. "
+                    "The order state is UNCERTAIN and may have reached the exchange. Run reconcile() to confirm.",
+                    symbol=sec.symbol,
+                    side=parsed_side,
+                    quantity=quantity,
+                    price=price,
+                    payload=payload,
+                    original_error=exc,
+                ) from exc
+
+            latency = LatencyMetrics(t0_prep_start_ns=t0, t1_send_start_ns=t1, t2_recv_done_ns=t2)
+            try:
+                body = response.json()
+                ok = response.status_code == 200 and str(body.get("status")) == "200"
+                message = body.get("message")
+                order_id = str(body.get("data")) if body.get("data") is not None else None
+            except Exception:
+                ok, message, order_id = False, response.text[:300], None
+
+            return OrderResult(
+                submitted=ok,
+                side=parsed_side,
+                symbol=sec.symbol,
+                quantity=quantity,
+                price=price,
+                band=None,
+                message=message,
+                payload=payload,
+                exchange_order_id=order_id,
+                latency=latency,
+                order_mode="AMO",
+            )
+
+        # NORMAL order path
         band = await self.get_price_band(sec.symbol) if check_band else None
 
-        problems: list[str] = []
+        problems = []
 
         if sec.board_lot and quantity % sec.board_lot != 0:
             problems.append(f"quantity must be a multiple of {sec.board_lot}")
@@ -816,6 +1115,7 @@ class TmsAsyncBroker(AsyncBroker):
                 message="validated; dry-run mode (not submitted)",
                 payload=payload,
                 latency=latency,
+                order_mode="NORMAL",
             )
 
         try:
@@ -862,6 +1162,7 @@ class TmsAsyncBroker(AsyncBroker):
             message=message,
             payload=payload,
             latency=latency,
+            order_mode="NORMAL",
         )
 
     async def cancel_order(self, exchange_order_id: str) -> bool:

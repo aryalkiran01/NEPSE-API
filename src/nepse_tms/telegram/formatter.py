@@ -51,14 +51,14 @@ def get_tms_account_keyboard() -> Dict[str, Any]:
     return {
         "inline_keyboard": [
             [
-                {"text": "🔐 Test Connection", "callback_data": "/tms_test"},
+                {"text": "🔐 LOGIN / TEST CONNECTION", "callback_data": "/tms_test"},
             ],
             [
-                {"text": "✏️ Update Credentials", "callback_data": "/tms_update"},
-                {"text": "🗑 Clear Credentials", "callback_data": "/tms_clear"},
+                {"text": "✏️ UPDATE CREDENTIALS", "callback_data": "/tms_update"},
+                {"text": "🗑 CLEAR CREDENTIALS", "callback_data": "/tms_clear"},
             ],
             [
-                {"text": "⬅️ Back", "callback_data": "/start"},
+                {"text": "⬅️ BACK", "callback_data": "/start"},
             ],
         ]
     }
@@ -80,9 +80,30 @@ def get_order_input_keyboard(side: str = "BUY") -> Dict[str, Any]:
     }
 
 
-def get_order_confirmation_keyboard(token_id: str, is_live: bool = False, side: str = "BUY") -> Dict[str, Any]:
+def get_market_closed_mode_keyboard() -> Dict[str, Any]:
+    """Return keyboard for choosing order mode when market is closed."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🟢 NORMAL ORDER", "callback_data": "/order_mode NORMAL"},
+                {"text": "🕐 AMO ORDER", "callback_data": "/order_mode AMO"},
+            ],
+            [
+                {"text": "❌ CANCEL", "callback_data": "/cancel"},
+            ]
+        ]
+    }
+
+
+def get_order_confirmation_keyboard(
+    token_id: str, is_live: bool = False, side: str = "BUY", order_mode: str = "NORMAL"
+) -> Dict[str, Any]:
     """Return confirmation keyboard with single-use token callback."""
-    confirm_text = f"⚠️ CONFIRM REAL {side.upper()}" if is_live else f"✅ CONFIRM {side.upper()}"
+    is_amo = str(order_mode).upper() == "AMO"
+    if is_amo:
+        confirm_text = f"⚠️ CONFIRM REAL AMO {side.upper()}" if is_live else f"🕐 CONFIRM AMO {side.upper()}"
+    else:
+        confirm_text = f"⚠️ CONFIRM REAL {side.upper()}" if is_live else f"✅ CONFIRM {side.upper()}"
     return {
         "inline_keyboard": [
             [
@@ -94,21 +115,25 @@ def get_order_confirmation_keyboard(token_id: str, is_live: bool = False, side: 
 
 
 def format_tms_account_settings(
-    tms_id: Optional[str] = None,
+    broker_id: Optional[str] = None,
+    tms_url: Optional[str] = None,
     username: Optional[str] = None,
     has_password: bool = False,
     connection_status: str = "NOT CONNECTED",
+    tms_id: Optional[str] = None,
 ) -> str:
+    effective_broker_id = broker_id or tms_id
     pass_display = "••••••••" if has_password else "<i>Not Configured</i>"
     user_display = username if username else "<i>Not Configured</i>"
-    id_display = tms_id if tms_id else "<i>Not Configured</i>"
+    broker_display = effective_broker_id if effective_broker_id else "<i>Not Configured</i>"
+    url_display = tms_url if tms_url else "<i>Not Configured</i>"
 
     lines = [
         "🔐 <b>TMS ACCOUNT</b>",
         "────────────────────",
     ]
 
-    if not has_password and not username and not tms_id:
+    if not has_password and not username and not effective_broker_id:
         lines.extend([
             "🔴 <b>TMS NOT CONFIGURED</b>",
             "",
@@ -117,7 +142,8 @@ def format_tms_account_settings(
         ])
 
     lines.extend([
-        f"<b>TMS ID:</b> {id_display}",
+        f"<b>Broker ID:</b> {broker_display}",
+        f"<b>TMS URL:</b> {url_display}",
         f"<b>Username:</b> {user_display}",
         f"<b>Password:</b> {pass_display}",
         "",
@@ -220,35 +246,57 @@ def format_account_dashboard(
     ])
 
 
-def format_holdings_list(holdings: List[Dict[str, Any]]) -> str:
+def format_holdings_list(
+    holdings: Optional[List[Dict[str, Any]]] = None,
+    mode: str = "PAPER",
+    error_message: Optional[str] = None,
+) -> str:
+    mode_badge = f"{mode} 🟢" if mode == "LIVE" else f"{mode} 📝"
+    if error_message:
+        return f"📦 <b>MY HOLDINGS ({mode_badge})</b>\n────────────────────\n⚠️ <i>{error_message}</i>"
+
     if not holdings:
-        return "📦 <b>MY HOLDINGS</b>\n\n<i>No depository holdings found.</i>"
+        if mode == "LIVE":
+            return f"📦 <b>MY HOLDINGS ({mode_badge})</b>\n\n<i>TMS returned 0 holdings</i>"
+        return f"📦 <b>MY HOLDINGS ({mode_badge})</b>\n\n<i>No depository holdings found.</i>"
 
     lines = [
-        "📦 <b>MY HOLDINGS</b>",
+        f"📦 <b>MY HOLDINGS ({mode_badge})</b>",
         "────────────────────",
     ]
 
     for h in holdings:
         symbol = h.get("symbol", "N/A")
-        qty = h.get("total_quantity", 0)
-        free = h.get("free_quantity", 0)
-        avg = h.get("avg_cost", 0.0) or 0.0
-        ltp = h.get("ltp") or avg or 100.0
-        val = qty * ltp
-        pnl = (ltp - avg) * qty if avg > 0 else 0.0
-        pnl_sign = "+" if pnl >= 0 else ""
+        qty = float(h.get("total_quantity", 0))
+        free = float(h.get("free_quantity", qty))
+        avg = float(h.get("avg_cost", 0.0) or 0.0)
+        ltp = float(h.get("ltp") or avg or 0.0)
+        val = float(h.get("value") if h.get("value") is not None else (qty * ltp))
+
+        if avg > 0 and ltp > 0:
+            pnl = (ltp - avg) * qty
+            pct = ((ltp - avg) / avg) * 100.0
+            h_sign = "+" if pnl > 0 else ("-" if pnl < 0 else "")
+            h_pct_sign = "+" if pct > 0 else ("-" if pct < 0 else "")
+            avg_str = f"Rs. {avg:,.2f}"
+            pnl_str = f"{h_sign}Rs. {abs(pnl):,.2f} ({h_pct_sign}{abs(pct):.2f}%)"
+        else:
+            avg_str = "N/A"
+            pnl_str = "N/A"
+
+        qty_display = f"{int(qty)}" if qty.is_integer() else f"{qty:.2f}"
+        free_display = f"{int(free)}" if free.is_integer() else f"{free:.2f}"
 
         lines.extend([
             f"<b>{symbol}</b>",
-            f"• Qty: {qty} (Free: {free})",
-            f"• Avg: Rs. {avg:.1f} | LTP: Rs. {ltp:.1f}",
-            f"• Value: Rs. {val:,.1f}",
-            f"• P/L: {pnl_sign}Rs. {pnl:,.1f}",
+            f"• Qty: {qty_display} (Free: {free_display})",
+            f"• Buy Avg: {avg_str} | LTP: Rs. {ltp:,.2f}",
+            f"• Value: Rs. {val:,.2f}",
+            f"• Unrealized P/L: {pnl_str}",
             "",
         ])
 
-    return "\n".join(lines)
+    return "\n".join(lines).strip()
 
 
 def format_live_market(
@@ -460,9 +508,32 @@ def format_order_review(
     stop_loss: Optional[float] = None,
     account_id: str = "N/A",
     mode: str = "PAPER",
+    order_mode: str = "NORMAL",
 ) -> str:
     est_val = quantity * price
     is_live = str(mode).upper() == "LIVE"
+    is_amo = str(order_mode).upper() == "AMO"
+
+    if is_amo:
+        lines = [
+            "🕐 <b>AFTER MARKET ORDER</b>",
+            "────────────────────",
+            f"<b>Side:</b> {side.upper()}",
+            f"<b>Symbol:</b> {symbol.upper()}",
+            f"<b>Quantity:</b> {quantity}",
+            f"<b>Price:</b> Rs. {price:.2f}",
+            "<b>Order Type:</b> LIMIT",
+            "<b>Mode:</b> AMO",
+            f"<b>TMS Account:</b> {account_id}",
+            f"<b>Trading Mode:</b> {mode.upper()}",
+            "",
+            "⚠️ <i>This will submit an AMO order to TMS.</i>",
+        ]
+        if target:
+            lines.append(f"<b>Target:</b> Rs. {target:.2f}")
+        if stop_loss:
+            lines.append(f"<b>Stop Loss:</b> Rs. {stop_loss:.2f}")
+        return "\n".join(lines)
 
     lines = []
     if is_live:
@@ -491,6 +562,29 @@ def format_order_review(
         lines.append(f"<b>Stop Loss:</b> Rs. {stop_loss:.2f}")
 
     return "\n".join(lines)
+
+
+def format_amo_execution_result(
+    side: str,
+    symbol: str,
+    quantity: int,
+    price: float,
+    order_id: Optional[str] = None,
+    status: str = "SUBMITTED",
+) -> str:
+    """Format AMO submission result."""
+    tms_id_str = order_id or "N/A"
+    return "\n".join([
+        "✅ <b>AMO ORDER SUBMITTED</b>",
+        "────────────────────",
+        f"<b>Side:</b> {side.upper()}",
+        f"<b>Symbol:</b> {symbol.upper()}",
+        f"<b>Quantity:</b> {quantity}",
+        f"<b>Price:</b> Rs. {price:.2f}",
+        "<b>Mode:</b> AMO 🕐",
+        f"<b>Status:</b> {status}",
+        f"<b>TMS Order ID:</b> <code>{tms_id_str}</code>",
+    ])
 
 
 def format_paper_execution_result(
@@ -692,8 +786,7 @@ def format_orders(orders: List[Dict[str, Any]], mode: str = "PAPER") -> str:
         price = o.get("price") or o.get("requested_price") or o.get("submitted_price", 0.0)
         state = o.get("status") or o.get("state", "UNKNOWN")
         ts = o.get("created_at") or o.get("timestamp") or "N/A"
-        time_str = ts.split("T")[-1][:8] if "T" in str(ts) else str(ts)[:16]
-        ord_mode = o.get("mode") or mode
+        ord_mode = o.get("order_mode") or o.get("mode") or mode
         lines.append(f"• <code>{str(order_id)[:10]}</code> | <b>{symbol}</b> {side} {qty} @ Rs {price:.1f} | <i>{state}</i> | {time_str} | <b>{ord_mode}</b>")
 
     return "\n".join(lines)
@@ -705,33 +798,73 @@ def format_portfolio_view(
     todays_pnl: float = 0.0,
     holdings: Optional[List[Dict[str, Any]]] = None,
     is_stale: bool = False,
+    mode: str = "PAPER",
+    error_message: Optional[str] = None,
+    has_pnl: bool = False,
+    pnl_pct: float = 0.0,
+    holdings_val: Optional[float] = None,
 ) -> str:
-    pnl_sign = "+" if todays_pnl >= 0 else ""
+    pnl_sign = "+" if todays_pnl > 0 else ("-" if todays_pnl < 0 else "")
     pnl_emoji = "📈" if todays_pnl >= 0 else "📉"
+    pnl_pct_sign = "+" if pnl_pct > 0 else ("-" if pnl_pct < 0 else "")
+
+    mode_badge = f"{mode} 🟢" if mode == "LIVE" else f"{mode} 📝"
+    h_val = holdings_val if holdings_val is not None else max(0.0, portfolio_val - cash)
 
     lines = [
-        "💼 <b>PORTFOLIO</b>",
+        f"💼 <b>PORTFOLIO ({mode_badge})</b>",
         "────────────────────",
         f"<b>Available Cash:</b> Rs. {cash:,.2f}",
+        f"<b>Holdings Value:</b> Rs. {h_val:,.2f}",
         f"<b>Portfolio Value:</b> Rs. {portfolio_val:,.2f}",
-        f"{pnl_emoji} <b>Today's Unrealized P/L:</b> {pnl_sign}Rs. {todays_pnl:,.2f}{' (stale)' if is_stale else ''}",
-        "",
-        "<b>Holdings:</b>",
     ]
 
-    if not holdings:
-        lines.append("<i>No open depository holdings.</i>")
+    if has_pnl and todays_pnl != 0.0:
+        lines.append(
+            f"{pnl_emoji} <b>Today's Unrealized P/L:</b> {pnl_sign}Rs. {abs(todays_pnl):,.2f} ({pnl_pct_sign}{abs(pnl_pct):.2f}%){' (stale)' if is_stale else ''}"
+        )
+    else:
+        lines.append(
+            f"{pnl_emoji} <b>Today's Unrealized P/L:</b> Rs. {abs(todays_pnl):,.2f}{' (stale)' if is_stale else ''}"
+        )
+
+    lines.append("")
+    lines.append("<b>Holdings:</b>")
+
+    if error_message:
+        lines.append(f"⚠️ <i>{error_message}</i>")
+    elif not holdings:
+        if mode == "LIVE":
+            lines.append("<i>TMS returned 0 holdings</i>")
+        else:
+            lines.append("<i>No open depository holdings.</i>")
     else:
         for h in holdings:
             sym = h.get("symbol", "N/A")
-            qty = h.get("total_quantity", 0)
-            free = h.get("free_quantity", 0)
-            avg = h.get("avg_cost", 0.0) or 0.0
-            ltp = h.get("ltp") or avg or 100.0
-            pnl = (ltp - avg) * qty if avg > 0 else 0.0
-            h_sign = "+" if pnl >= 0 else ""
+            qty = float(h.get("total_quantity", 0))
+            free = float(h.get("free_quantity", qty))
+            avg = float(h.get("avg_cost", 0.0) or 0.0)
+            ltp = float(h.get("ltp") or avg or 0.0)
+            mkt_val = float(h.get("value") if h.get("value") is not None else (qty * ltp))
+
+            if avg > 0 and ltp > 0:
+                pnl = (ltp - avg) * qty
+                pct = ((ltp - avg) / avg) * 100.0
+                h_sign = "+" if pnl > 0 else ("-" if pnl < 0 else "")
+                h_pct_sign = "+" if pct > 0 else ("-" if pct < 0 else "")
+                pnl_str = f"{h_sign}Rs. {abs(pnl):,.2f} ({h_pct_sign}{abs(pct):.2f}%)"
+                avg_str = f"Rs. {avg:,.2f}"
+            else:
+                avg_str = "N/A"
+                pnl_str = "N/A"
+
+            qty_display = f"{int(qty)}" if qty.is_integer() else f"{qty:.2f}"
+            free_display = f"{int(free)}" if free.is_integer() else f"{free:.2f}"
+
             lines.append(
-                f"• <b>{sym}</b>: {qty} shares (Free: {free}) @ Rs. {avg:.1f} | LTP: Rs. {ltp:.1f} | P/L: {h_sign}Rs. {pnl:,.1f}"
+                f"• <b>{sym}</b>: {qty_display} shares (Free: {free_display})\n"
+                f"  Buy Avg: {avg_str} | LTP: Rs. {ltp:,.2f}\n"
+                f"  Value: Rs. {mkt_val:,.2f} | Unrealized P/L: {pnl_str}"
             )
 
     return "\n".join(lines)

@@ -19,6 +19,7 @@ from nepse_tms.errors import (
 from nepse_tms.execution.enums import ExecutionOrderState
 from nepse_tms.execution.models import ExecutionRecord, HotPathMetrics
 from nepse_tms.market.events import PriceEvent
+from nepse_tms.models import AccountSnapshot
 from nepse_tms.risk import RiskEngine
 from nepse_tms.strategy import StrategyEngine
 from nepse_tms.strategy.models import ExecutionIntent
@@ -194,6 +195,7 @@ class HotPathExecutionEngine:
         price_event: Optional[PriceEvent] = None,
         free_quantity: Optional[float] = None,
         available_collateral: Optional[float] = None,
+        order_mode: str = "NORMAL",
     ) -> ExecutionRecord:
         """
         Execute a manual order (e.g. from Telegram) through the exact same Risk Engine -> Broker pipeline.
@@ -211,7 +213,54 @@ class HotPathExecutionEngine:
             side=side,
             quantity=quantity,
             price=price,
+            order_mode=order_mode,
         )
+
+        dpr_low: Optional[float] = None
+        dpr_high: Optional[float] = None
+        tick_size: Optional[float] = None
+        board_lot: int = 1
+        max_allowed_qty: int = 100000
+
+        # Refresh account data and security metadata from broker if available
+        if self.broker:
+            try:
+                if hasattr(self.broker, "get_security"):
+                    sec = await self.broker.get_security(symbol)
+                    if sec:
+                        dpr_low = sec.dpr_low
+                        dpr_high = sec.dpr_high
+                        tick_size = sec.tick_size
+                        if sec.board_lot:
+                            board_lot = sec.board_lot
+                        if sec.max_quantity:
+                            max_allowed_qty = sec.max_quantity
+
+                snap = None
+                if hasattr(self.broker, "get_account_snapshot"):
+                    s = await self.broker.get_account_snapshot()
+                    if isinstance(s, AccountSnapshot):
+                        snap = s
+
+                if side == Side.BUY and available_collateral is None:
+                    if snap is not None:
+                        available_collateral = snap.available_collateral
+                    elif hasattr(self.broker, "get_account"):
+                        acc = await self.broker.get_account()
+                        if acc is not None and not isinstance(acc, tuple):
+                            if getattr(acc, "available_collateral", None) is not None and isinstance(getattr(acc, "available_collateral", None), (int, float)):
+                                available_collateral = float(acc.available_collateral)
+                            elif getattr(acc, "collateral", None) is not None and isinstance(getattr(acc, "collateral", None), (int, float)):
+                                available_collateral = float(acc.collateral)
+                elif side == Side.SELL and free_quantity is None:
+                    if snap is not None:
+                        free_quantity = snap.get_free_quantity(symbol)
+                    elif hasattr(self.broker, "get_free_quantity"):
+                        fq = await self.broker.get_free_quantity(symbol)
+                        if fq is not None and isinstance(fq, (int, float)):
+                            free_quantity = float(fq)
+            except Exception as exc:
+                logger.debug("Failed to auto-refresh broker metadata in execution engine: %s", exc)
 
         # 1. Risk Engine Validation
         risk_res = self.risk_engine.validate_order(
@@ -223,6 +272,12 @@ class HotPathExecutionEngine:
             price_event=price_event,
             free_quantity=free_quantity,
             available_collateral=available_collateral,
+            board_lot=board_lot,
+            max_allowed_qty=max_allowed_qty,
+            order_mode=order_mode,
+            dpr_low=dpr_low,
+            dpr_high=dpr_high,
+            tick_size=tick_size,
         )
 
         t_risk_done = time.perf_counter_ns()
@@ -244,6 +299,7 @@ class HotPathExecutionEngine:
                 symbol=symbol,
                 quantity=quantity,
                 price=price,
+                order_mode=order_mode,
             )
             t_resp_done = time.perf_counter_ns()
 

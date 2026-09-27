@@ -4,12 +4,14 @@ In-Memory Paper Broker for pipeline testing and dry-run execution.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 
 from nepse_tms.broker import AsyncBroker
 from nepse_tms.models import (
     Account,
+    AccountSnapshot,
     Holding,
     Order,
     OrderResult,
@@ -74,6 +76,24 @@ class PaperBroker(AsyncBroker):
     async def get_account(self) -> Account:
         return self._account
 
+    async def get_account_snapshot(self) -> AccountSnapshot:
+        acc = await self.get_account()
+        holdings = await self.get_positions(held_only=True)
+        tot_col = float(acc.collateral or 0.0)
+        util_col = float(acc.utilized_collateral or 0.0)
+        avail_col = float(acc.available_collateral if acc.available_collateral is not None else tot_col)
+        return AccountSnapshot(
+            available_collateral=avail_col,
+            total_collateral=tot_col,
+            utilized_collateral=util_col,
+            holdings=holdings,
+            timestamp=time.time(),
+            authenticated=self._authenticated,
+            display_name=acc.display_name,
+            client_id=acc.client_id,
+            raw=getattr(acc, "raw", {}),
+        )
+
     async def get_positions(self, *, held_only: bool = True) -> list[Holding]:
         rows = list(self._holdings.values())
         if held_only:
@@ -123,8 +143,10 @@ class PaperBroker(AsyncBroker):
         dry_run: bool = False,
         allow_crossing: bool = True,
         check_band: bool = True,
+        order_mode: str = "NORMAL",
     ) -> OrderResult:
         parsed_side = Side.parse(side)
+        is_amo = str(order_mode).upper() == "AMO"
         if dry_run:
             return OrderResult(
                 submitted=False,
@@ -134,9 +156,11 @@ class PaperBroker(AsyncBroker):
                 price=price,
                 dry_run=True,
                 message="Paper dry-run OK",
+                order_mode="AMO" if is_amo else "NORMAL",
             )
         self._order_counter += 1
-        exchange_order_id = f"PAPER-{self._order_counter}"
+        exchange_order_id = f"PAPER-AMO-{self._order_counter}" if is_amo else f"PAPER-{self._order_counter}"
+        status_str = "AMO_SUBMITTED" if is_amo else "OPEN"
         order = Order(
             exchange_order_id=exchange_order_id,
             symbol=symbol,
@@ -145,17 +169,20 @@ class PaperBroker(AsyncBroker):
             price=price,
             traded_quantity=0.0,
             remaining_quantity=float(quantity),
-            status="OPEN",
+            status=status_str,
+            order_mode="AMO" if is_amo else "NORMAL",
         )
         self._orders.append(order)
+        msg = "Paper AMO order submitted" if is_amo else "Paper order accepted"
         return OrderResult(
             submitted=True,
             side=parsed_side,
             symbol=symbol,
             quantity=quantity,
             price=price,
-            message="Paper order accepted",
+            message=msg,
             exchange_order_id=exchange_order_id,
+            order_mode="AMO" if is_amo else "NORMAL",
         )
 
     async def cancel_order(self, exchange_order_id: str) -> bool:

@@ -229,13 +229,18 @@ class RiskEngine:
         available_collateral: Optional[float] = None,
         board_lot: int = 1,
         max_allowed_qty: int = 100000,
+        order_mode: str = "NORMAL",
+        dpr_low: Optional[float] = None,
+        dpr_high: Optional[float] = None,
+        tick_size: Optional[float] = None,
     ) -> RiskCheckResult:
         """
         Validate a manual order (e.g. from Telegram) against all risk limits.
-        Enforces user isolation, quantity bounds, price bands, collateral, kill switch, circuit breaker,
-        stale market data, and quantity reservations.
+        Enforces user isolation, quantity bounds, price bands (or DPR for AMO), collateral, kill switch,
+        circuit breaker, stale market data, and quantity reservations.
         """
         failed: List[str] = []
+        is_amo = str(order_mode).upper() == "AMO"
 
         # 1. Authenticated user isolation
         if not user_id or user_id.strip() == "":
@@ -249,17 +254,17 @@ class RiskEngine:
         if self.circuit_breaker.is_tripped():
             failed.append("CIRCUIT_BREAKER_TRIPPED")
 
-        # 4. Market open
+        # 4. Market open check (NORMAL requires market open; AMO is specifically designed for market closed)
         if not self.is_market_open():
-            failed.append("MARKET_CLOSED")
-
+            if not is_amo:
+                failed.append("MARKET_CLOSED")
 
         # 5. TMS connection healthy
         if not self.tms_connection_healthy:
             failed.append("TMS_CONNECTION_UNHEALTHY")
 
-        # 6. Market data fresh
-        if price_event and price_event.is_stale(self.config.max_price_age_ms):
+        # 6. Market data fresh (enforced for NORMAL live trading; for AMO outside hours market feeds may be inactive)
+        if not is_amo and price_event and price_event.is_stale(self.config.max_price_age_ms):
             failed.append(f"MARKET_DATA_STALE ({price_event.age_ms:.2f}ms)")
 
         # 7. Valid symbol
@@ -274,9 +279,20 @@ class RiskEngine:
         if max_allowed_qty > 0 and quantity > max_allowed_qty:
             failed.append(f"QUANTITY_EXCEEDS_MAX_{max_allowed_qty}")
 
-        # 9. Valid price & price band (±10% of LTP)
+        # 9. Valid price & price band
         if price <= 0:
             failed.append("PRICE_NON_POSITIVE")
+        elif is_amo:
+            # AMO Price Validation: enforce tick size and Daily Price Range bounds
+            if tick_size and tick_size > 0:
+                if abs(round(price / tick_size) * tick_size - price) > 1e-9:
+                    problems_tick = f"PRICE_NOT_ON_TICK_{tick_size}"
+                    failed.append(problems_tick)
+            if dpr_low is not None and dpr_high is not None and dpr_low > 0 and dpr_high >= dpr_low:
+                if not (dpr_low <= price <= dpr_high):
+                    failed.append(
+                        f"PRICE_OUTSIDE_DPR_RANGE (Price Rs {price:.2f} outside [{dpr_low:.2f}, {dpr_high:.2f}])"
+                    )
         elif price_event and price_event.price > 0:
             lower_band = price_event.price * 0.90
             upper_band = price_event.price * 1.10

@@ -151,15 +151,48 @@ class Holding:
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> "Holding":
+        sym = data.get("scripCode") or data.get("symbol") or ""
+        tot = float(data.get("totalQuantity") or data.get("dematQuantity") or data.get("quantity") or 0.0)
+        free = float(
+            data.get("freeQuantity")
+            if data.get("freeQuantity") is not None
+            else tot
+        )
         return cls(
-            symbol=data.get("scripCode", ""),
-            total_quantity=float(data.get("totalQuantity") or 0.0),
-            free_quantity=float(data.get("freeQuantity") or 0.0),
-            security_name=data.get("securityName"),
+            symbol=sym,
+            total_quantity=tot,
+            free_quantity=free,
+            security_name=data.get("securityName") or data.get("companyName"),
             isin=data.get("isin"),
             boid=data.get("boid"),
             raw=data,
         )
+
+    @property
+    def avg_cost(self) -> float:
+        for k in ("wacc", "averageCost", "avgCost", "avg_cost", "rate", "purchasePrice", "costPrice", "buyPrice"):
+            val = self.raw.get(k)
+            if val is not None:
+                try:
+                    v = float(val)
+                    if v > 0:
+                        return v
+                except (ValueError, TypeError):
+                    pass
+        return 0.0
+
+    @property
+    def ltp(self) -> float | None:
+        for k in ("lastTradedPrice", "ltp", "closePrice", "currentPrice"):
+            val = self.raw.get(k)
+            if val is not None:
+                try:
+                    v = float(val)
+                    if v > 0:
+                        return v
+                except (ValueError, TypeError):
+                    pass
+        return None
 
 
 @dataclass(frozen=True)
@@ -176,10 +209,12 @@ class Order:
     status: str | None
     order_time: str | None = None
     id: int | None = None
+    order_mode: str = "NORMAL"
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> "Order":
+        mode = "AMO" if data.get("afterMarketOrder") or data.get("isAmo") else "NORMAL"
         return cls(
             exchange_order_id=data.get("exchangeOrderId"),
             symbol=data.get("symbol", ""),
@@ -191,6 +226,7 @@ class Order:
             status=data.get("activeStatus"),
             order_time=data.get("orderTime"),
             id=data.get("id"),
+            order_mode=mode,
             raw=data,
         )
 
@@ -267,6 +303,7 @@ class OrderResult:
     payload: dict[str, Any] = field(default_factory=dict, repr=False)
     exchange_order_id: str | None = None
     latency: LatencyMetrics | None = None
+    order_mode: str = "NORMAL"
 
     def __bool__(self) -> bool:
         return self.submitted
@@ -289,6 +326,35 @@ class Account:
         if self.collateral is None or self.utilized_collateral is None:
             return None
         return self.collateral - self.utilized_collateral
+
+
+@dataclass(frozen=True)
+class AccountSnapshot:
+    """Live snapshot of account limits and holdings from the broker."""
+
+    available_collateral: float
+    total_collateral: float
+    utilized_collateral: float
+    holdings: list[Holding]
+    timestamp: float
+    authenticated: bool
+    display_name: str | None = None
+    client_id: int | None = None
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    def get_free_quantity(self, symbol: str) -> float:
+        sym = symbol.strip().upper()
+        for h in self.holdings:
+            if h.symbol.strip().upper() == sym:
+                return float(h.free_quantity)
+        return 0.0
+
+    def get_holding(self, symbol: str) -> Holding | None:
+        sym = symbol.strip().upper()
+        for h in self.holdings:
+            if h.symbol.strip().upper() == sym:
+                return h
+        return None
 
 
 @dataclass(frozen=True)

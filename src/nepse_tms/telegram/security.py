@@ -22,7 +22,13 @@ import os
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Optional, Set, Union
+
+from nepse_tms.broker_resolver import (
+    BrokerConfigurationError,
+    normalize_broker_id,
+    resolve_tms_base_url,
+)
 
 logger = logging.getLogger("nepse_tms.telegram.security")
 
@@ -90,6 +96,7 @@ class ConfirmationToken:
     price: float
     target: Optional[float] = None
     stop_loss: Optional[float] = None
+    order_mode: str = "NORMAL"
     created_at_sec: float = field(default_factory=time.time)
     ttl_sec: float = 60.0  # Expire after 60 seconds
 
@@ -118,6 +125,7 @@ class ConfirmationManager:
         target: Optional[float] = None,
         stop_loss: Optional[float] = None,
         ttl_sec: float = 60.0,
+        order_mode: str = "NORMAL",
     ) -> ConfirmationToken:
         token_id = f"CONF-{uuid.uuid4().hex[:8].upper()}"
         tok = ConfirmationToken(
@@ -130,6 +138,7 @@ class ConfirmationManager:
             price=price,
             target=target,
             stop_loss=stop_loss,
+            order_mode=order_mode,
             created_at_sec=time.time(),
             ttl_sec=ttl_sec,
         )
@@ -176,6 +185,8 @@ class UserSession:
     user_id: str
     chat_id: str
     username: Optional[str] = None
+    broker_id: Optional[str] = None
+    tms_url: Optional[str] = None
     tms_id: Optional[str] = None
     tms_username: Optional[str] = None
     tms_user_id: Optional[str] = None
@@ -190,13 +201,31 @@ class UserSession:
     order_flow_updated_at: float = field(default_factory=time.time)
 
     def has_credentials(self) -> bool:
-        """Check if user has configured TMS ID, username and encrypted password."""
-        uname = self.tms_username or self.tms_user_id
-        return bool(uname and self.encrypted_pass)
+        """Check if user has configured Broker ID, username and encrypted password."""
+        has_id = bool(self.broker_id)
+        uname = bool(self.tms_username or self.tms_user_id)
+        return bool(has_id and uname and self.encrypted_pass)
 
-    def set_tms_credentials(self, tms_id: str, username: str, password: str) -> None:
-        """Securely store TMS credentials with encrypted password in memory."""
-        self.tms_id = str(tms_id).strip()
+    def set_tms_credentials(
+        self,
+        broker_id: Optional[Union[str, int]] = None,
+        username: str = "",
+        password: str = "",
+        custom_url: Optional[str] = None,
+        tms_id: Optional[Union[str, int]] = None,
+    ) -> None:
+        """Securely store TMS credentials with resolved URL and encrypted password in memory."""
+        effective_id = broker_id if broker_id is not None else tms_id
+        clean_id = normalize_broker_id(effective_id) or (str(effective_id).strip() if effective_id else "")
+        self.broker_id = clean_id if clean_id else None
+        self.tms_id = clean_id if clean_id else None
+        if clean_id or custom_url:
+            try:
+                self.tms_url = resolve_tms_base_url(broker_id=clean_id, base_url=custom_url)
+            except BrokerConfigurationError:
+                self.tms_url = None
+        else:
+            self.tms_url = None
         self.tms_username = str(username).strip()
         self.tms_user_id = self.tms_username
         self.encrypted_pass = encrypt_credential(password.strip())
@@ -204,6 +233,8 @@ class UserSession:
 
     def clear_tms_credentials(self) -> None:
         """Wipe configured credentials and active authentication state."""
+        self.broker_id = None
+        self.tms_url = None
         self.tms_id = None
         self.tms_username = None
         self.tms_user_id = None
