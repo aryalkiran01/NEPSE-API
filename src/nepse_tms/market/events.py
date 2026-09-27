@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Optional
 
 
 @dataclass(frozen=True)
@@ -19,10 +19,15 @@ class PriceEvent:
     price: float
     timestamp_ns: int = field(default_factory=time.perf_counter_ns)
     source: str = "unknown"
-    sequence: int | None = None
-    volume: float | None = None
-    change: float | None = None
-    pct_change: float | None = None
+    sequence: Optional[int] = None
+    volume: Optional[float] = None
+    change: Optional[float] = None
+    pct_change: Optional[float] = None
+    turnover: Optional[float] = None
+    open_price: Optional[float] = None
+    high_price: Optional[float] = None
+    low_price: Optional[float] = None
+    close_price: Optional[float] = None
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property

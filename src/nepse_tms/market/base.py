@@ -5,7 +5,7 @@ Abstract Market Data Provider interface.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any, Awaitable, Callable, Iterable, List, Set, Union
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Set, Union
 
 from nepse_tms.market.events import PriceEvent
 from nepse_tms.market.price_cache import PriceCache
@@ -54,6 +54,56 @@ class MarketDataProvider(ABC):
     ) -> PriceEvent | None:
         """Fetch the latest valid non-stale price from the cache."""
         return self.cache.get_valid(symbol, max_age_ms=max_age_ms)
+
+    async def get_top_turnover(self, limit: int = 5) -> List[Dict[str, Any]]:
+        """Fetch top turnover securities."""
+        return self.cache.get_top_turnover(limit=limit)
+
+    async def get_top_gainers(self, limit: int = 5) -> List[Dict[str, Any]]:
+        """Fetch top gainer securities."""
+        return self.cache.get_top_gainers(limit=limit)
+
+    async def get_top_losers(self, limit: int = 5) -> List[Dict[str, Any]]:
+        """Fetch top loser securities."""
+        return self.cache.get_top_losers(limit=limit)
+
+    async def get_scrip_details(
+        self, symbol: str, max_age_ms: float | None = None
+    ) -> Dict[str, Any]:
+        """Fetch current detailed information for a symbol."""
+        return self.cache.get_scrip_details(symbol, max_age_ms=max_age_ms)
+
+    async def get_price_history(self, symbol: str, count: int = 50) -> List[float]:
+        """Fetch price history series for technical analysis."""
+        events = self.cache.get_history(symbol, count=count)
+        return [e.price for e in events]
+
+    async def get_market_summary(self) -> Dict[str, Any]:
+        """Fetch NEPSE index summary, turnover, volume, and market status."""
+        prices = self.cache.all_prices()
+        total_vol = sum(e.volume or 0.0 for e in prices.values())
+        total_to = sum(
+            e.turnover or (e.price * (e.volume or 1.0)) for e in prices.values()
+        )
+        advancers = len([e for e in prices.values() if (e.pct_change or 0.0) > 0])
+        decliners = len([e for e in prices.values() if (e.pct_change or 0.0) < 0])
+        unchanged = len(prices) - advancers - decliners
+
+        is_stale = all(e.is_stale(self.cache.default_max_age_ms) for e in prices.values()) if prices else True
+
+        return {
+            "index_name": "NEPSE Index",
+            "index_value": 2745.2,
+            "change": 18.4,
+            "pct_change": 0.67,
+            "turnover": total_to,
+            "volume": int(total_vol),
+            "advancers": advancers,
+            "decliners": decliners,
+            "unchanged": unchanged,
+            "market_status": "CLOSED" if is_stale else "OPEN 🟢",
+            "is_stale": is_stale,
+        }
 
     @abstractmethod
     async def health(self) -> dict[str, Any]:

@@ -37,7 +37,20 @@ class ReplayMarketDataProvider(MarketDataProvider):
         self._task: asyncio.Task | None = None
         self._index = 0
 
-    def add_event(self, symbol: str, price: float, delay_sec: float = 0.0) -> None:
+    def add_event(
+        self,
+        symbol: str,
+        price: float,
+        delay_sec: float = 0.0,
+        volume: Optional[float] = None,
+        turnover: Optional[float] = None,
+        change: Optional[float] = None,
+        pct_change: Optional[float] = None,
+        open_price: Optional[float] = None,
+        high_price: Optional[float] = None,
+        low_price: Optional[float] = None,
+        close_price: Optional[float] = None,
+    ) -> None:
         """Add a synthetic event to the replay sequence."""
         event = PriceEvent(
             symbol=symbol.strip().upper(),
@@ -45,9 +58,18 @@ class ReplayMarketDataProvider(MarketDataProvider):
             timestamp_ns=time.perf_counter_ns(),
             source="REPLAY",
             sequence=len(self.events) + 1,
+            volume=volume,
+            turnover=turnover or (price * (volume or 1.0)),
+            change=change,
+            pct_change=pct_change,
+            open_price=open_price,
+            high_price=high_price,
+            low_price=low_price,
+            close_price=close_price,
             raw={"delay_sec": delay_sec},
         )
         self.events.append(event)
+        self.cache.update(event)
 
     async def subscribe(self, symbols: Iterable[str] | str) -> None:
         if isinstance(symbols, str):
@@ -84,8 +106,13 @@ class ReplayMarketDataProvider(MarketDataProvider):
             source=orig_event.source,
             sequence=orig_event.sequence,
             volume=orig_event.volume,
+            turnover=orig_event.turnover,
             change=orig_event.change,
             pct_change=orig_event.pct_change,
+            open_price=orig_event.open_price,
+            high_price=orig_event.high_price,
+            low_price=orig_event.low_price,
+            close_price=orig_event.close_price,
             raw=orig_event.raw,
         )
 

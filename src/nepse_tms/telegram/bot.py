@@ -329,37 +329,62 @@ class TelegramControlBot:
         return format_holdings_list(holdings)
 
     async def _handle_market(self) -> str:
+        if self.market_provider:
+            summary = await self.market_provider.get_market_summary()
+            text = format_live_market(
+                index_name=summary.get("index_name", "NEPSE Index"),
+                index_value=summary.get("index_value", 2745.2),
+                change=summary.get("change", 18.4),
+                pct_change=summary.get("pct_change", 0.67),
+                turnover=summary.get("turnover", 4520000000.0),
+                volume=summary.get("volume", 12450000),
+                advancers=summary.get("advancers", 142),
+                decliners=summary.get("decliners", 89),
+                unchanged=summary.get("unchanged", 12),
+                market_status=summary.get("market_status", "OPEN 🟢"),
+            )
+            if summary.get("is_stale"):
+                text += "\n\n⚠️ <b>MARKET_DATA_STALE</b>\n<i>Data is outdated. Live automated trading actions are paused.</i>"
+            return text
         return format_live_market()
 
     async def _handle_scrip(self, cmd: ParsedCommand) -> str:
         if not cmd.args:
             return "Usage: /scrip <SYMBOL> (e.g. /scrip ABC)"
         symbol = cmd.args[0].upper()
-        ltp = 568.0
-        if self.market_provider:
-            evt = await self.market_provider.latest_price(symbol)
-            if evt:
-                ltp = evt.price
 
-        tech = TechnicalSignalService.evaluate(symbol, ltp)
-        return format_scrip_details(
-            symbol=symbol,
-            ltp=ltp,
-            change_pct=8.02,
-            volume=124500,
-            turnover=70600000.0,
-            tech_report=tech,
-        )
+        if self.market_provider:
+            details = await self.market_provider.get_scrip_details(symbol)
+            history = await self.market_provider.get_price_history(symbol)
+            ltp = details.get("ltp", 568.0)
+            tech = TechnicalSignalService.evaluate(symbol, ltp, price_history=history if history else None)
+
+            text = format_scrip_details(
+                symbol=symbol,
+                ltp=ltp,
+                change_pct=details.get("pct_change", 0.0),
+                volume=int(details.get("volume", 0)),
+                turnover=details.get("turnover", 0.0),
+                tech_report=tech,
+            )
+            if details.get("is_stale"):
+                text += "\n\n⚠️ <b>MARKET_DATA_STALE</b>"
+            return text
+
+        tech = TechnicalSignalService.evaluate(symbol, 568.0)
+        return format_scrip_details(symbol=symbol, ltp=568.0, change_pct=8.02, volume=124500, turnover=70600000.0, tech_report=tech)
 
     async def _handle_signals(self, cmd: ParsedCommand) -> str:
         symbol = cmd.args[0].upper() if cmd.args else "ABC"
         ltp = 568.0
+        history = None
         if self.market_provider:
             evt = await self.market_provider.latest_price(symbol)
             if evt:
                 ltp = evt.price
+            history = await self.market_provider.get_price_history(symbol)
 
-        tech = TechnicalSignalService.evaluate(symbol, ltp)
+        tech = TechnicalSignalService.evaluate(symbol, ltp, price_history=history if history else None)
         return tech.to_formatted_str()
 
     async def _handle_buy_review(self, cmd: ParsedCommand, session: Any) -> str:

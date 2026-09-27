@@ -91,9 +91,11 @@ class TmsMarketDataProvider(MarketDataProvider):
             self._task = None
 
     async def health(self) -> dict[str, Any]:
+        healthy = self._running
         return {
             "provider": "TmsMarketDataProvider",
             "running": self._running,
+            "healthy": healthy,
             "subscribed_symbols_count": len(self.subscribed_symbols),
             "cached_symbols_count": len(self.cache.all_prices()),
             "poll_interval": self.poll_interval,
