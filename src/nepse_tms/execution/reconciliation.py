@@ -387,6 +387,7 @@ class ReconciliationEngine:
         risk_engine: RiskEngine,
         order_matcher: Optional[OrderMatcher] = None,
         db_writer: Optional[Any] = None,
+        trade_ledger: Optional[Any] = None,
     ) -> None:
         self.store = store
         self.broker = broker
@@ -394,6 +395,7 @@ class ReconciliationEngine:
         self.risk_engine = risk_engine
         self.order_matcher = order_matcher or OrderMatcher()
         self.db_writer = db_writer or getattr(store, "writer", None)
+        self.trade_ledger = trade_ledger
         self.reconciliation_complete: bool = False
         self.system_armed: bool = False
 
@@ -544,6 +546,52 @@ class ReconciliationEngine:
             for h in tms_holdings:
                 if h.symbol:
                     self.risk_engine.valid_symbols.add(h.symbol.upper())
+                    if self.trade_ledger:
+                        from nepse_tms.ledger.engine import PositionLot
+                        sym = h.symbol.upper()
+                        pos = self.trade_ledger.positions.setdefault(sym, PositionLot(sym))
+                        pos.quantity = h.total_quantity
+                        cost_price = getattr(h, "cost_price", None) or getattr(h, "avg_cost", None)
+                        if cost_price:
+                            pos.total_cost = h.total_quantity * cost_price
+
+        # Hydrate trade ledger from DB trade history
+        if self.trade_ledger and self.db_writer and hasattr(self.db_writer, "get_trade_history"):
+            try:
+                db_trades = await self.db_writer.get_trade_history(limit=500)
+                from nepse_tms.ledger.models import TradeLedgerEntry, TradeState
+                for tr in db_trades:
+                    tid = tr.get("trade_id") or str(tr.get("id"))
+                    if not any(t.trade_id == tid for t in self.trade_ledger.closed_trades):
+                        entry = TradeLedgerEntry(
+                            trade_id=tid,
+                            user_id=tr.get("user_id") or "",
+                            account_id=tr.get("account_id") or "",
+                            strategy_id=tr.get("strategy_id") or "",
+                            execution_id=tr.get("execution_id") or "",
+                            entry_order_id=tr.get("entry_order_id") or "",
+                            exit_order_id=tr.get("exit_order_id") or "",
+                            trigger_id=tr.get("trigger_id") or "",
+                            symbol=tr.get("symbol") or "",
+                            side=Side[tr.get("side", "SELL")] if tr.get("side") in Side.__members__ else Side.SELL,
+                            total_quantity=tr.get("quantity", 0),
+                            filled_quantity=tr.get("quantity", 0),
+                            entry_quantity=tr.get("entry_quantity") or tr.get("quantity", 0),
+                            exit_quantity=tr.get("exit_quantity") or tr.get("quantity", 0),
+                            entry_price=tr.get("entry_price", 0.0),
+                            entry_avg_price=tr.get("entry_avg_price") or tr.get("entry_price", 0.0),
+                            exit_price=tr.get("exit_price"),
+                            exit_avg_price=tr.get("exit_avg_price") or tr.get("exit_price", 0.0),
+                            gross_pnl=tr.get("gross_pnl", 0.0),
+                            total_fees=tr.get("fees", 0.0),
+                            net_pnl=tr.get("net_pnl") or tr.get("realized_pnl", 0.0),
+                            roi_pct=tr.get("roi_pct", 0.0),
+                            slippage=tr.get("slippage", 0.0),
+                            state=TradeState.CLOSED,
+                        )
+                        self.trade_ledger.closed_trades.append(entry)
+            except Exception as exc:
+                logger.warning("Failed to hydrate trade ledger from DB during reconciliation: %s", exc)
 
         # Step 3: Reconcile execution records (Crash Recovery for all 5 scenarios)
         local_records = self.store.get_execution_records()

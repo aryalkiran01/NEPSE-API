@@ -227,20 +227,38 @@ CREATE INDEX IF NOT EXISTS idx_positions_user ON positions(user_id);
 -- ===================================================================
 CREATE TABLE IF NOT EXISTS trades (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_id            TEXT,
+    user_id             TEXT,
+    account_id          TEXT,
     strategy_id         TEXT,
+    execution_id        TEXT,
+    entry_order_id      TEXT,
+    exit_order_id       TEXT,
+    trigger_id          TEXT,
     symbol              TEXT    NOT NULL,
     side                TEXT    NOT NULL,
     quantity            INTEGER NOT NULL,
+    entry_quantity      INTEGER,
+    exit_quantity       INTEGER,
     entry_price         REAL    NOT NULL,
+    entry_avg_price     REAL,
     exit_price          REAL,
-    realized_pnl       REAL,
+    exit_avg_price      REAL,
+    gross_pnl           REAL    NOT NULL DEFAULT 0.0,
+    realized_pnl       REAL    NOT NULL DEFAULT 0.0,
+    net_pnl             REAL    NOT NULL DEFAULT 0.0,
+    roi_pct             REAL    NOT NULL DEFAULT 0.0,
+    slippage            REAL    NOT NULL DEFAULT 0.0,
     fees                REAL    NOT NULL DEFAULT 0.0,
+    holding_duration_s  REAL,
     opened_at           TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     closed_at           TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_trades_strategy_id ON trades(strategy_id);
 CREATE INDEX IF NOT EXISTS idx_trades_symbol ON trades(symbol);
+CREATE INDEX IF NOT EXISTS idx_trades_user ON trades(user_id);
+
 
 -- ===================================================================
 -- 12. Fees

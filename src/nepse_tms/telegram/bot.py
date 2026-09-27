@@ -763,18 +763,38 @@ class TelegramControlBot:
     async def _handle_pnl(self) -> str:
         summary: Dict[str, Any] = {}
         if self.trade_ledger:
-            summary = self.trade_ledger.get_trade_summary()
+            market_prices: Dict[str, float] = {}
+            is_stale = False
+            if self.market_provider:
+                try:
+                    open_symbols = set(self.trade_ledger.positions.keys())
+                    for sym in open_symbols:
+                        ticker = await self.market_provider.get_ticker(sym)
+                        if ticker and ticker.ltp > 0:
+                            market_prices[sym] = ticker.ltp
+                            if getattr(ticker, "is_stale", False):
+                                is_stale = True
+                        else:
+                            is_stale = True
+                except Exception as exc:
+                    logger.warning("Failed to fetch fresh market data for P/L: %s", exc)
+                    is_stale = True
+            summary = self.trade_ledger.get_trade_summary(market_prices=market_prices, is_market_stale=is_stale)
         elif self.db_writer:
             summary = await self.db_writer.get_todays_pnl()
 
         return format_pnl(summary)
 
     async def _handle_history(self) -> str:
-        events: List[Dict[str, Any]] = []
-        if self.db_writer:
-            events = await self.db_writer.get_recent_system_events(limit=10)
+        records: List[Dict[str, Any]] = []
+        if self.trade_ledger:
+            records = self.trade_ledger.get_history()
+        elif self.db_writer:
+            records = await self.db_writer.get_trade_history()
+        if not records and self.db_writer:
+            records = await self.db_writer.get_recent_system_events(limit=10)
 
-        return format_history(events)
+        return format_history(records)
 
 
     # -----------------------------------------------------------------

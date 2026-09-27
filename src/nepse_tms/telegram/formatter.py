@@ -311,41 +311,67 @@ def format_orders(orders: List[Dict[str, Any]]) -> str:
 def format_pnl(pnl_summary: Dict[str, Any]) -> str:
     realized = pnl_summary.get("realized_pnl", 0.0)
     unrealized = pnl_summary.get("unrealized_pnl", 0.0)
-    total_fees = pnl_summary.get("total_fees", 0.0)
+    fees = pnl_summary.get("total_fees", 0.0)
+    net = pnl_summary.get("net_pnl", 0.0)
     trades = pnl_summary.get("trade_count", 0)
     wins = pnl_summary.get("win_count", 0)
     losses = pnl_summary.get("loss_count", 0)
-    win_rate = (wins / trades * 100.0) if trades > 0 else 0.0
+    win_rate = pnl_summary.get("win_rate_pct", (wins / trades * 100.0) if trades > 0 else 0.0)
+    roi_pct = pnl_summary.get("roi_pct", 0.0)
+    is_stale = pnl_summary.get("is_unrealized_stale", False)
 
-    pnl_emoji = "📈🟢" if realized >= 0 else "📉🔴"
-
-    return "\n".join([
-        f"<b>P&L LEDGER SUMMARY</b> {pnl_emoji}",
-        "────────────────────",
-        f"<b>Realized P&L:</b> Rs {realized:,.2f}",
-        f"<b>Unrealized P&L:</b> Rs {unrealized:,.2f}",
-        f"<b>Total Fees:</b> Rs {total_fees:,.2f}",
-        f"<b>Total Trades:</b> {trades}",
-        f"<b>Wins / Losses:</b> {wins} / {losses} ({win_rate:.1f}% win rate)",
-    ])
-
-
-def format_history(events: List[Dict[str, Any]]) -> str:
-    if not events:
-        return "<b>SYSTEM HISTORY</b> 📜\n\n<i>No history records found.</i>"
+    realized_sign = "+" if realized > 0 else ("-" if realized < 0 else "")
+    unrealized_sign = "+" if unrealized > 0 else ("-" if unrealized < 0 else "")
+    net_sign = "+" if net > 0 else ("-" if net < 0 else "")
+    roi_sign = "+" if roi_pct > 0 else ("-" if roi_pct < 0 else "")
 
     lines = [
-        "<b>RECENT SYSTEM HISTORY</b> 📜",
+        "📊 <b>P/L</b>",
+        "",
+        f"Realized:      {realized_sign}Rs. {abs(realized):,.2f}",
+        f"Unrealized:    {unrealized_sign}Rs. {abs(unrealized):,.2f}{' (stale)' if is_stale else ''}",
+        f"Fees:          Rs. {fees:,.2f}",
+        f"Net:           {net_sign}Rs. {abs(net):,.2f}",
+        "",
+        f"Trades: {trades}",
+        f"Wins: {wins}",
+        f"Losses: {losses}",
+        f"Win Rate: {win_rate:.1f}%",
+        "",
+        f"ROI: {roi_sign}{roi_pct:.2f}%",
+    ]
+    if is_stale:
+        lines.append("\n⚠️ <i>Unrealized P/L marked stale due to unverified market data.</i>")
+    return "\n".join(lines)
+
+
+def format_history(trades_or_events: List[Dict[str, Any]]) -> str:
+    if not trades_or_events:
+        return "📜 <b>TRADE HISTORY</b>\n\n<i>No trade records found.</i>"
+
+    lines = [
+        "📜 <b>TRADE HISTORY</b>",
         "────────────────────",
     ]
 
-    for ev in events[:10]:
-        event_type = ev.get("event_type", "EVENT")
-        severity = ev.get("severity", "INFO")
-        msg = ev.get("message", "")
-        timestamp = ev.get("timestamp", "")
-        time_str = timestamp.split("T")[-1][:8] if "T" in timestamp else timestamp
-        lines.append(f"• [{time_str}] [{severity}] <b>{event_type}</b>: {msg}")
+    for item in trades_or_events[:10]:
+        if "symbol" in item and ("entry_price" in item or "entry_avg_price" in item):
+            sym = item.get("symbol", "N/A")
+            side = item.get("side", "N/A")
+            qty = item.get("quantity") or item.get("entry_quantity", 0)
+            entry_p = item.get("entry_avg_price") or item.get("entry_price", 0.0)
+            exit_p = item.get("exit_avg_price") or item.get("exit_price")
+            pnl = item.get("net_pnl") or item.get("realized_pnl", 0.0)
+            pnl_sign = "+" if pnl >= 0 else ""
+            exit_str = f" → Exit Rs. {exit_p:.1f} [{pnl_sign}Rs. {pnl:,.1f}]" if exit_p is not None else " [OPEN]"
+            lines.append(f"• <b>{sym}</b> {side} {qty} @ Rs. {entry_p:.1f}{exit_str}")
+        else:
+            event_type = item.get("event_type", "EVENT")
+            severity = item.get("severity", "INFO")
+            msg = item.get("message", "")
+            timestamp = item.get("timestamp", "")
+            time_str = timestamp.split("T")[-1][:8] if "T" in timestamp else timestamp
+            lines.append(f"• [{time_str}] [{severity}] <b>{event_type}</b>: {msg}")
 
     return "\n".join(lines)
 

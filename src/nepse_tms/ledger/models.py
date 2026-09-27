@@ -88,13 +88,18 @@ class TradeLedgerEntry:
     """
     Complete trade lifecycle record with full P&L accounting.
 
-    A trade begins with the first fill and closes when all quantity
-    is accounted for (full fill or explicit closure).
+    A trade begins with position entry fills and closes when all or part of the
+    quantity is exited (full fill or partial closure).
     """
 
     trade_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: str = ""
+    account_id: str = ""
     strategy_id: str = ""
     execution_id: str = ""
+    entry_order_id: str = ""
+    exit_order_id: str = ""
+    trigger_id: str = ""
     symbol: str = ""
     side: Side = Side.SELL
 
@@ -102,11 +107,15 @@ class TradeLedgerEntry:
     total_quantity: int = 0
     filled_quantity: int = 0
     remaining_quantity: int = 0
+    entry_quantity: int = 0
+    exit_quantity: int = 0
 
     # Prices
     entry_price: float = 0.0
+    entry_avg_price: float = 0.0
     avg_fill_price: float = 0.0
     exit_price: Optional[float] = None
+    exit_avg_price: float = 0.0
     trigger_price: float = 0.0
 
     # Financial
@@ -115,9 +124,10 @@ class TradeLedgerEntry:
     net_pnl: float = 0.0
     roi_pct: float = 0.0
 
-    # Slippage
+    # Slippage & Execution
     slippage: float = 0.0
     slippage_pct: float = 0.0
+    execution_ids: List[str] = field(default_factory=list)
 
     # State
     state: TradeState = TradeState.OPEN
@@ -131,7 +141,7 @@ class TradeLedgerEntry:
     def holding_duration_ns(self) -> int:
         """Holding duration in nanoseconds."""
         end = self.closed_at_ns or time.perf_counter_ns()
-        return end - self.opened_at_ns
+        return max(0, end - self.opened_at_ns)
 
     @property
     def holding_duration_ms(self) -> float:
@@ -139,7 +149,7 @@ class TradeLedgerEntry:
 
     @property
     def holding_duration_s(self) -> float:
-        return self.holding_duration_ns / 1_000_000_000.0
+        return round(self.holding_duration_ns / 1_000_000_000.0, 4)
 
     @property
     def is_open(self) -> bool:
@@ -155,23 +165,36 @@ class TradeLedgerEntry:
 
     @property
     def cost_basis(self) -> float:
-        """Total cost basis = entry_price × total_quantity."""
-        return self.entry_price * self.total_quantity
+        """Total cost basis = entry_avg_price × entry_quantity."""
+        price = self.entry_avg_price if self.entry_avg_price > 0 else self.entry_price
+        qty = self.entry_quantity if self.entry_quantity > 0 else self.total_quantity
+        return price * qty
 
     def to_dict(self) -> dict:
         """Serialise for DB persistence or JSON export."""
+        entry_p = self.entry_avg_price if self.entry_avg_price > 0 else self.entry_price
+        exit_p = self.exit_avg_price if self.exit_avg_price > 0 else (self.exit_price or self.avg_fill_price)
         return {
             "trade_id": self.trade_id,
+            "user_id": self.user_id,
+            "account_id": self.account_id,
             "strategy_id": self.strategy_id,
             "execution_id": self.execution_id,
+            "entry_order_id": self.entry_order_id,
+            "exit_order_id": self.exit_order_id,
+            "trigger_id": self.trigger_id,
             "symbol": self.symbol,
             "side": self.side.name,
             "total_quantity": self.total_quantity,
             "filled_quantity": self.filled_quantity,
             "remaining_quantity": self.remaining_quantity,
+            "entry_quantity": self.entry_quantity or self.total_quantity,
+            "exit_quantity": self.exit_quantity or self.filled_quantity,
             "entry_price": self.entry_price,
+            "entry_avg_price": entry_p,
             "avg_fill_price": self.avg_fill_price,
             "exit_price": self.exit_price,
+            "exit_avg_price": exit_p,
             "trigger_price": self.trigger_price,
             "gross_pnl": self.gross_pnl,
             "total_fees": self.total_fees,
@@ -181,6 +204,9 @@ class TradeLedgerEntry:
             "slippage_pct": self.slippage_pct,
             "state": self.state.value,
             "fill_count": self.fill_count,
+            "execution_ids": self.execution_ids,
+            "holding_duration_s": self.holding_duration_s,
             "opened_at_ns": self.opened_at_ns,
             "closed_at_ns": self.closed_at_ns,
         }
+

@@ -1,21 +1,17 @@
 """
-Trade Ledger Engine.
+Trade Ledger Engine with Advanced P&L Accounting.
 
-Manages trade lifecycle from open → partial fills → closure with full
-financial accounting. Integrates with configurable fee schedules and
-direction-aware slippage tracking.
-
-CRITICAL PATH NON-BLOCKING RULE:
-- The ledger is updated AFTER the hot path completes.
-- P&L calculations are pure arithmetic on in-memory data.
-- DB persistence is delegated to AsyncDatabaseWriter (fire-and-forget).
+Manages trade lifecycle, position cost-basis tracking, partial fill aggregation,
+multi-entry/multi-exit P&L calculations, configurable fee schedules, direction-aware
+slippage, and startup reconciliation.
 """
 
 from __future__ import annotations
 
 import logging
 import time
-from typing import Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 
 from nepse_tms.ledger.fees import FeeBreakdown, FeeSchedule, ZeroFeeSchedule
 from nepse_tms.ledger.models import (
@@ -29,30 +25,58 @@ from nepse_tms.models import Side
 logger = logging.getLogger("nepse_tms.ledger.engine")
 
 
+class PositionLot:
+    """Represents an open position lot for cost-basis P&L tracking."""
+
+    def __init__(self, symbol: str, user_id: str = "") -> None:
+        self.symbol = symbol.upper()
+        self.user_id = user_id
+        self.quantity: float = 0.0
+        self.total_cost: float = 0.0
+        self.opened_at_ns: int = time.perf_counter_ns()
+
+    @property
+    def avg_cost(self) -> float:
+        return round(self.total_cost / self.quantity, 4) if self.quantity > 0 else 0.0
+
+    def add_entry(self, qty: float, price: float) -> None:
+        self.quantity += qty
+        self.total_cost += qty * price
+
+    def close_quantity(self, qty: float) -> tuple[float, float]:
+        """
+        Close a portion of the open position.
+        Returns (closed_qty, entry_avg_cost_for_closed_portion).
+        """
+        if self.quantity <= 0:
+            return (0.0, 0.0)
+        closed_qty = min(qty, self.quantity)
+        cost_per_unit = self.avg_cost
+        self.quantity -= closed_qty
+        self.total_cost = self.quantity * cost_per_unit
+        return (closed_qty, cost_per_unit)
+
+
 class TradeLedger:
     """
-    In-memory trade ledger engine with full P&L accounting.
+    Advanced Trade Ledger and P&L Engine.
 
-    Trade lifecycle:
-    1. open_trade() — creates a new entry when a strategy triggers.
-    2. record_fill() — accumulates fills (partial or full), computes
-       VWAP fill price, fees, slippage, and P&L.
-    3. close_trade() — finalises the entry when fully filled or
-       explicitly closed.
-
-    P&L calculation (long-position close / SELL):
-        gross_pnl = (exit_price - entry_price) × quantity
-        net_pnl   = gross_pnl - total_fees
-
-    P&L calculation (short-position close / BUY):
-        gross_pnl = (entry_price - exit_price) × quantity
-        net_pnl   = gross_pnl - total_fees
+    P&L Formulas:
+    - Gross P/L (Long / SELL exit):  (exit_avg_price - entry_avg_price) × quantity
+    - Gross P/L (Short / BUY exit): (entry_avg_price - exit_avg_price) × quantity
+    - Net P/L:                     Gross P/L - Total Fees
+    - ROI %:                       (Net P/L / Entry Cost Basis) × 100
+    - Holding Duration:            Exit Timestamp - Entry Timestamp (seconds / ms)
+    - Slippage (SELL):             fill_price - trigger_price
+    - Slippage (BUY):              trigger_price - fill_price
+    - Unrealized P/L:              (current_price - avg_cost) × open_quantity
     """
 
     def __init__(self, fee_schedule: FeeSchedule | None = None) -> None:
         self.fee_schedule = fee_schedule or ZeroFeeSchedule()
         self.trades: Dict[str, TradeLedgerEntry] = {}
         self.closed_trades: List[TradeLedgerEntry] = []
+        self.positions: Dict[str, PositionLot] = {}  # symbol -> PositionLot
 
     def open_trade(
         self,
@@ -63,25 +87,27 @@ class TradeLedger:
         entry_price: float,
         trigger_price: float = 0.0,
         strategy_id: str = "",
+        user_id: str = "",
+        account_id: str = "",
+        trigger_id: str = "",
     ) -> TradeLedgerEntry:
-        """
-        Open a new trade in the ledger.
-
-        The entry_price is the reference price from the strategy (e.g. the
-        limit price submitted). The avg_fill_price will diverge as actual
-        fills arrive.
-        """
+        """Open a new trade entry in the ledger."""
         entry = TradeLedgerEntry(
             execution_id=execution_id,
             strategy_id=strategy_id,
+            user_id=user_id,
+            account_id=account_id,
+            trigger_id=trigger_id,
             symbol=symbol.upper(),
             side=side,
             total_quantity=quantity,
             filled_quantity=0,
             remaining_quantity=quantity,
             entry_price=entry_price,
+            entry_avg_price=entry_price,
             trigger_price=trigger_price,
             state=TradeState.OPEN,
+            execution_ids=[execution_id] if execution_id else [],
         )
         self.trades[execution_id] = entry
         logger.info(
@@ -96,18 +122,11 @@ class TradeLedger:
         fill_quantity: int,
         fill_price: float,
         trigger_price: float | None = None,
+        user_id: str = "",
     ) -> TradeLedgerEntry | None:
         """
         Record a fill against an open trade.
-
-        Handles:
-        - Partial fills (accumulates toward total_quantity).
-        - VWAP avg_fill_price across multiple fills.
-        - Per-fill fee computation via the configured FeeSchedule.
-        - Direction-aware slippage for each fill.
-        - Auto-closure when filled_quantity == total_quantity.
-
-        Returns the updated TradeLedgerEntry, or None if trade not found.
+        Handles VWAP, fees, direction-aware slippage, and auto-closure.
         """
         entry = self.trades.get(execution_id)
         if entry is None:
@@ -118,13 +137,11 @@ class TradeLedger:
             logger.warning("record_fill: trade %s already closed", execution_id)
             return entry
 
-        # Compute fees for this fill
         turnover = fill_quantity * fill_price
         fee_result: FeeBreakdown = self.fee_schedule.compute(
-            fill_quantity, fill_price, turnover,
+            fill_quantity, fill_price, turnover
         )
 
-        # Slippage calculation
         effective_trigger = trigger_price if trigger_price is not None else entry.trigger_price
         slip = SlippageRecord(
             trigger_price=effective_trigger,
@@ -132,7 +149,6 @@ class TradeLedger:
             side=entry.side,
         )
 
-        # Create fill event
         fill_event = FillEvent(
             execution_id=execution_id,
             symbol=entry.symbol,
@@ -154,11 +170,9 @@ class TradeLedger:
                 (prev_value + fill_price * fill_quantity) / entry.filled_quantity, 4
             )
 
-        # Accumulate fees
         entry.total_fees = round(entry.total_fees + fee_result.total, 2)
 
-        # Accumulate weighted slippage
-        # Track as cumulative value-weighted slippage per unit
+        # Slippage averaging
         total_slip_value = 0.0
         for f in entry.fills:
             fs = SlippageRecord(
@@ -174,18 +188,32 @@ class TradeLedger:
                     (entry.slippage / entry.trigger_price) * 100.0, 4
                 )
 
-        # Update state
-        if entry.filled_quantity >= entry.total_quantity:
-            entry.state = TradeState.PARTIALLY_FILLED  # Temporarily, will be closed
-        else:
-            entry.state = TradeState.PARTIALLY_FILLED
-
-        # Compute P&L (uses avg_fill_price as exit for sell, or entry for buy)
+        entry.state = TradeState.PARTIALLY_FILLED
         self._compute_pnl(entry)
 
         # Auto-close if fully filled
         if entry.filled_quantity >= entry.total_quantity:
             self._close_entry(entry)
+
+        # Update position lots
+        sym = entry.symbol.upper()
+        if entry.side == Side.BUY:
+            pos = self.positions.setdefault(sym, PositionLot(sym, user_id=user_id or entry.user_id))
+            pos.add_entry(fill_quantity, fill_price)
+        elif entry.side == Side.SELL and sym in self.positions:
+            pos = self.positions[sym]
+            closed_qty, entry_cost = pos.close_quantity(fill_quantity)
+            if entry_cost > 0:
+                entry.entry_price = entry_cost
+                entry.entry_avg_price = entry_cost
+                entry.entry_quantity = fill_quantity
+                entry.exit_quantity = fill_quantity
+                entry.exit_price = entry.avg_fill_price
+                entry.exit_avg_price = entry.avg_fill_price
+            if pos.quantity <= 0:
+                del self.positions[sym]
+
+        self._compute_pnl(entry)
 
         logger.info(
             "Fill recorded: %s %d×%.2f (fee=%.2f, slip=%.4f, filled=%d/%d)",
@@ -199,13 +227,7 @@ class TradeLedger:
         execution_id: str,
         exit_price: float | None = None,
     ) -> TradeLedgerEntry | None:
-        """
-        Explicitly close a trade.
-
-        If exit_price is provided, it overrides avg_fill_price for P&L.
-        Use for manual closures or when the fill price differs from
-        the last recorded fill.
-        """
+        """Explicitly close a trade entry."""
         entry = self.trades.get(execution_id)
         if entry is None:
             logger.warning("close_trade: trade %s not found", execution_id)
@@ -216,8 +238,10 @@ class TradeLedger:
 
         if exit_price is not None:
             entry.exit_price = exit_price
+            entry.exit_avg_price = exit_price
         elif entry.avg_fill_price > 0:
             entry.exit_price = entry.avg_fill_price
+            entry.exit_avg_price = entry.avg_fill_price
 
         self._compute_pnl(entry)
         self._close_entry(entry)
@@ -233,25 +257,95 @@ class TradeLedger:
         return list(self.closed_trades)
 
     def get_total_realized_pnl(self) -> float:
-        return round(sum(t.net_pnl for t in self.closed_trades), 2)
+        return round(sum(t.net_pnl for t in self.closed_trades if t.side == Side.SELL or t.exit_price is not None), 2)
 
     def get_total_fees(self) -> float:
         return round(sum(t.total_fees for t in self.closed_trades), 2)
 
-    def get_trade_summary(self) -> dict:
-        """Aggregate statistics across all closed trades."""
-        closed = self.closed_trades
+    def calculate_unrealized_pnl(
+        self, market_prices: dict[str, float], is_stale: bool = False
+    ) -> dict[str, Any]:
+        """
+        Calculate unrealized P/L for open positions using live market data.
+
+        Unrealized P/L = (Current Price - Average Cost) × Open Quantity
+        If market data is stale, marks P/L as stale/unavailable.
+        """
+        if is_stale:
+            return {
+                "unrealized_pnl": 0.0,
+                "is_stale": True,
+                "warning": "MARKET_DATA_STALE: Market prices are outdated.",
+                "positions_detail": [],
+            }
+
+        total_unrealized = 0.0
+        details = []
+        for sym, pos in self.positions.items():
+            if pos.quantity <= 0:
+                continue
+            curr_price = market_prices.get(sym.upper())
+            if curr_price is not None and curr_price > 0:
+                pos_unrealized = round((curr_price - pos.avg_cost) * pos.quantity, 2)
+                total_unrealized += pos_unrealized
+                details.append({
+                    "symbol": sym,
+                    "quantity": pos.quantity,
+                    "avg_cost": pos.avg_cost,
+                    "current_price": curr_price,
+                    "unrealized_pnl": pos_unrealized,
+                })
+
+        return {
+            "unrealized_pnl": round(total_unrealized, 2),
+            "is_stale": False,
+            "positions_detail": details,
+        }
+
+    def get_history(self, user_id: str | None = None) -> List[dict[str, Any]]:
+        """Return history of all closed and open trade ledger entries."""
+        trades_list = self.closed_trades + [t for t in self.trades.values() if t.is_open]
+        if user_id:
+            trades_list = [t for t in trades_list if t.user_id == user_id]
+        return [t.to_dict() for t in trades_list]
+
+    def get_trade_summary(
+        self,
+        market_prices: dict[str, float] | None = None,
+        is_market_stale: bool = False,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Aggregate comprehensive trade statistics across closed trades & open positions.
+        """
+        closed = [
+            t for t in self.closed_trades
+            if (user_id is None or t.user_id == user_id) and (t.side == Side.SELL or t.exit_price is not None)
+        ]
+        unrealized = self.calculate_unrealized_pnl(market_prices or {}, is_stale=is_market_stale)
+        unrealized_val = unrealized["unrealized_pnl"]
+
         if not closed:
             return {
                 "total_trades": 0,
+                "trade_count": 0,
                 "wins": 0,
+                "win_count": 0,
                 "losses": 0,
+                "loss_count": 0,
                 "win_rate_pct": 0.0,
                 "total_gross_pnl": 0.0,
                 "total_fees": 0.0,
                 "total_net_pnl": 0.0,
+                "realized_pnl": 0.0,
+                "unrealized_pnl": unrealized_val,
+                "is_unrealized_stale": unrealized.get("is_stale", False),
+                "net_pnl": unrealized_val,
+                "net_pnl_with_unrealized": unrealized_val,
                 "avg_roi_pct": 0.0,
+                "roi_pct": 0.0,
                 "avg_slippage": 0.0,
+                "disclaimer": "Win rate is a historical performance summary, not a prediction or guarantee.",
             }
 
         wins = [t for t in closed if t.net_pnl > 0]
@@ -264,62 +358,71 @@ class TradeLedger:
 
         return {
             "total_trades": len(closed),
+            "trade_count": len(closed),
             "wins": len(wins),
+            "win_count": len(wins),
             "losses": len(losses),
+            "loss_count": len(losses),
             "win_rate_pct": round(len(wins) / len(closed) * 100.0, 2),
             "total_gross_pnl": round(total_gross, 2),
             "total_fees": round(total_fees, 2),
             "total_net_pnl": round(total_net, 2),
+            "realized_pnl": round(total_net, 2),
+            "unrealized_pnl": unrealized_val,
+            "is_unrealized_stale": unrealized.get("is_stale", False),
+            "net_pnl": round(total_net + unrealized_val, 2),
+            "net_pnl_with_unrealized": round(total_net + unrealized_val, 2),
             "avg_roi_pct": round(avg_roi, 4),
+            "roi_pct": round(avg_roi, 4),
             "avg_slippage": round(avg_slip, 4),
+            "disclaimer": "Win rate is a historical performance summary, not a prediction or guarantee.",
         }
 
     # ─── Private helpers ──────────────────────────────────────────────
 
     def _compute_pnl(self, entry: TradeLedgerEntry) -> None:
         """
-        Compute gross P&L, net P&L, and ROI for a trade.
-
-        Long-position close (SELL exit):
-            gross = (avg_fill_price - entry_price) × filled_quantity
-
-        Short-position close (BUY exit):
-            gross = (entry_price - avg_fill_price) × filled_quantity
+        Compute gross P&L, net P&L, and ROI for a trade entry.
         """
         if entry.filled_quantity == 0:
             return
 
         exit_price = entry.exit_price or entry.avg_fill_price
+        entry_cost = entry.entry_avg_price if entry.entry_avg_price > 0 else entry.entry_price
 
         if entry.side == Side.SELL:
-            # Selling a long position: profit when fill > entry
+            # Selling a long position: profit when exit > entry_cost
             entry.gross_pnl = round(
-                (exit_price - entry.entry_price) * entry.filled_quantity, 2
+                (exit_price - entry_cost) * entry.filled_quantity, 2
             )
         else:
-            # Buying to close a short: profit when entry > fill
-            entry.gross_pnl = round(
-                (entry.entry_price - exit_price) * entry.filled_quantity, 2
-            )
+            # BUY side
+            if entry.exit_price is not None:
+                entry.gross_pnl = round(
+                    (entry_cost - entry.exit_price) * entry.filled_quantity, 2
+                )
+            else:
+                entry.gross_pnl = round(
+                    (entry.entry_price - entry.avg_fill_price) * entry.filled_quantity, 2
+                )
 
         entry.net_pnl = round(entry.gross_pnl - entry.total_fees, 2)
 
-        # ROI based on cost basis
-        cost_basis = entry.entry_price * entry.total_quantity
+        # ROI based on entry cost basis
+        cost_basis = entry_cost * entry.filled_quantity
         if cost_basis > 0:
             entry.roi_pct = round((entry.net_pnl / cost_basis) * 100.0, 4)
 
     def _close_entry(self, entry: TradeLedgerEntry) -> None:
-        """Finalize a trade entry as CLOSED."""
+        """Finalise a trade entry as CLOSED."""
         entry.state = TradeState.CLOSED
         entry.closed_at_ns = time.perf_counter_ns()
-        if entry.exit_price is None and entry.avg_fill_price > 0:
+        if entry.side == Side.SELL and entry.exit_price is None and entry.avg_fill_price > 0:
             entry.exit_price = entry.avg_fill_price
+            entry.exit_avg_price = entry.avg_fill_price
 
-        # Final P&L computation
         self._compute_pnl(entry)
 
-        # Move to closed list
         if entry not in self.closed_trades:
             self.closed_trades.append(entry)
 

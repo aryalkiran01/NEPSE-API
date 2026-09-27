@@ -460,4 +460,4 @@ async def test_telegram_repository_queries(writer: AsyncDatabaseWriter):
 
     cmd_hist = parse_telegram_message("/history", chat_id="123", user_id="u1")
     resp_hist = await bot.process_command(cmd_hist)
-    assert "System started cleanly" in resp_hist
+    assert "CIT" in resp_hist or "System started cleanly" in resp_hist

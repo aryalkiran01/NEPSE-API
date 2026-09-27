@@ -182,7 +182,7 @@ async def test_bot_positions_orders_pnl() -> None:
 
     cmd_pnl = parse_telegram_message("/pnl", chat_id="100")
     resp_pnl = await bot.process_command(cmd_pnl)
-    assert "P&L LEDGER SUMMARY" in resp_pnl
+    assert "P/L" in resp_pnl
 
 
 # ---------------------------------------------------------------------

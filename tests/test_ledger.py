@@ -190,14 +190,14 @@ class TestFullFill:
 class TestFullFillWithFees:
     def test_sell_full_fill_with_nepse_fees(self):
         """
-        SELL 100 × 566 = turnover 56,600
-        broker_commission: 56600 * 0.36% = 203.76
+        SELL 100 × 566 = turnover 56,600 (50k-500k tier rate = 0.37%)
+        broker_commission: 56600 * 0.37% = 209.42
         sebon_fee: 56600 * 0.015% = 8.49
         dp_charge: 25.0
-        total_fees: 237.25
+        total_fees: 242.91
 
         gross_pnl: (566-526)*100 = 4000
-        net_pnl: 4000 - 237.25 = 3762.75
+        net_pnl: 4000 - 242.91 = 3757.09
         """
         sched = NepseFeeSchedule()
         ledger = TradeLedger(fee_schedule=sched)
@@ -208,9 +208,9 @@ class TestFullFillWithFees:
 
         result = ledger.record_fill("EXEC-FEE-1", fill_quantity=100, fill_price=566.0)
 
-        assert result.total_fees == 237.25
+        assert result.total_fees == 242.91
         assert result.gross_pnl == 4000.0
-        assert result.net_pnl == 3762.75
+        assert result.net_pnl == 3757.09
 
 
 # =====================================================================

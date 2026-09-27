@@ -648,32 +648,106 @@ class AsyncDatabaseWriter:
         entry_price: float,
         exit_price: float | None = None,
         realized_pnl: float | None = None,
+        gross_pnl: float = 0.0,
+        net_pnl: float = 0.0,
+        roi_pct: float = 0.0,
         fees: float = 0.0,
         strategy_id: str | None = None,
+        trade_id: str | None = None,
+        user_id: str | None = None,
+        account_id: str | None = None,
+        execution_id: str | None = None,
+        entry_order_id: str | None = None,
+        exit_order_id: str | None = None,
+        trigger_id: str | None = None,
+        entry_quantity: int | None = None,
+        exit_quantity: int | None = None,
+        entry_avg_price: float | None = None,
+        exit_avg_price: float | None = None,
+        slippage: float = 0.0,
+        holding_duration_s: float | None = None,
     ) -> int:
         try:
+            rpnl = realized_pnl if realized_pnl is not None else net_pnl
             return await self.db.execute_insert(
                 """INSERT INTO trades
-                   (strategy_id, symbol, side, quantity, entry_price,
-                    exit_price, realized_pnl, fees)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (strategy_id, symbol.upper(), side, quantity, entry_price,
-                 exit_price, realized_pnl, fees),
+                   (trade_id, user_id, account_id, strategy_id, execution_id,
+                    entry_order_id, exit_order_id, trigger_id, symbol, side,
+                    quantity, entry_quantity, exit_quantity, entry_price, entry_avg_price,
+                    exit_price, exit_avg_price, gross_pnl, realized_pnl, net_pnl,
+                    roi_pct, slippage, fees, holding_duration_s)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    trade_id, user_id, account_id, strategy_id, execution_id,
+                    entry_order_id, exit_order_id, trigger_id, symbol.upper(), side,
+                    quantity, entry_quantity or quantity, exit_quantity, entry_price,
+                    entry_avg_price or entry_price, exit_price, exit_avg_price or exit_price,
+                    gross_pnl, rpnl, net_pnl, roi_pct, slippage, fees, holding_duration_s,
+                ),
             )
         except Exception as exc:
             logger.error("Failed to record trade %s: %s", symbol, exc)
             return 0
 
     async def close_trade(
-        self, trade_id: int, exit_price: float, realized_pnl: float
+        self,
+        trade_id: int | str,
+        exit_price: float,
+        realized_pnl: float,
+        gross_pnl: float | None = None,
+        net_pnl: float | None = None,
+        fees: float | None = None,
+        roi_pct: float | None = None,
+        holding_duration_s: float | None = None,
+        exit_quantity: int | None = None,
+        exit_avg_price: float | None = None,
     ) -> None:
         try:
-            await self.db.execute(
-                "UPDATE trades SET exit_price = ?, realized_pnl = ?, closed_at = ? WHERE id = ?",
-                (exit_price, realized_pnl, _now_iso(), trade_id),
-            )
+            gpnl = gross_pnl if gross_pnl is not None else realized_pnl
+            npnl = net_pnl if net_pnl is not None else realized_pnl
+            if isinstance(trade_id, int):
+                sql = """UPDATE trades SET exit_price = ?, exit_avg_price = COALESCE(?, ?),
+                         realized_pnl = ?, gross_pnl = COALESCE(?, gross_pnl),
+                         net_pnl = COALESCE(?, net_pnl), fees = COALESCE(?, fees),
+                         roi_pct = COALESCE(?, roi_pct), holding_duration_s = COALESCE(?, holding_duration_s),
+                         exit_quantity = COALESCE(?, exit_quantity), closed_at = ?
+                         WHERE id = ?"""
+                params = (
+                    exit_price, exit_avg_price, exit_price, realized_pnl, gpnl,
+                    npnl, fees, roi_pct, holding_duration_s, exit_quantity, _now_iso(), trade_id
+                )
+            else:
+                sql = """UPDATE trades SET exit_price = ?, exit_avg_price = COALESCE(?, ?),
+                         realized_pnl = ?, gross_pnl = COALESCE(?, gross_pnl),
+                         net_pnl = COALESCE(?, net_pnl), fees = COALESCE(?, fees),
+                         roi_pct = COALESCE(?, roi_pct), holding_duration_s = COALESCE(?, holding_duration_s),
+                         exit_quantity = COALESCE(?, exit_quantity), closed_at = ?
+                         WHERE trade_id = ?"""
+                params = (
+                    exit_price, exit_avg_price, exit_price, realized_pnl, gpnl,
+                    npnl, fees, roi_pct, holding_duration_s, exit_quantity, _now_iso(), trade_id
+                )
+            await self.db.execute(sql, params)
         except Exception as exc:
-            logger.error("Failed to close trade %d: %s", trade_id, exc)
+            logger.error("Failed to close trade %s: %s", trade_id, exc)
+
+    async def get_trade_history(
+        self, user_id: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        try:
+            if user_id:
+                rows = await self.db.fetch_all(
+                    "SELECT * FROM trades WHERE user_id = ? ORDER BY opened_at DESC LIMIT ?",
+                    (user_id, limit),
+                )
+            else:
+                rows = await self.db.fetch_all(
+                    "SELECT * FROM trades ORDER BY opened_at DESC LIMIT ?", (limit,)
+                )
+            return [dict(r) for r in rows]
+        except Exception as exc:
+            logger.error("Failed to fetch trade history: %s", exc)
+            return []
 
     # -----------------------------------------------------------------
     # P&L Snapshots
@@ -783,10 +857,6 @@ class AsyncDatabaseWriter:
             logger.error("Failed to log telegram command %s: %s", command, exc)
             return 0
 
-    # -----------------------------------------------------------------
-    # Repository Query Helpers (for Telegram & Application Layer)
-    # -----------------------------------------------------------------
-
     async def get_all_orders(self, user_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         try:
             if user_id:
@@ -838,16 +908,6 @@ class AsyncDatabaseWriter:
             return [dict(r) for r in rows]
         except Exception as exc:
             logger.error("Failed to fetch strategies: %s", exc)
-            return []
-
-    async def get_trade_history(self, user_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
-        try:
-            rows = await self.db.fetch_all(
-                "SELECT * FROM trades ORDER BY opened_at DESC LIMIT ?", (limit,)
-            )
-            return [dict(r) for r in rows]
-        except Exception as exc:
-            logger.error("Failed to fetch trade history: %s", exc)
             return []
 
     async def get_reconciliation_status(self) -> dict[str, Any]:

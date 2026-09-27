@@ -47,6 +47,8 @@ class Database:
 
         logger.info("Database connected and schema initialized: %s", self.db_path)
 
+    initialize = connect
+
     async def _migrate_schema(self) -> None:
         """Safely apply column additions for schema upgrades."""
         migrations = [
@@ -69,7 +71,24 @@ class Database:
             ("positions", "account_id", "TEXT"),
             ("positions", "reserved_quantity", "REAL NOT NULL DEFAULT 0.0"),
             ("positions", "updated_at", "TEXT"),
+            ("trades", "trade_id", "TEXT"),
+            ("trades", "user_id", "TEXT"),
+            ("trades", "account_id", "TEXT"),
+            ("trades", "execution_id", "TEXT"),
+            ("trades", "entry_order_id", "TEXT"),
+            ("trades", "exit_order_id", "TEXT"),
+            ("trades", "trigger_id", "TEXT"),
+            ("trades", "entry_quantity", "INTEGER"),
+            ("trades", "exit_quantity", "INTEGER"),
+            ("trades", "entry_avg_price", "REAL"),
+            ("trades", "exit_avg_price", "REAL"),
+            ("trades", "gross_pnl", "REAL NOT NULL DEFAULT 0.0"),
+            ("trades", "net_pnl", "REAL NOT NULL DEFAULT 0.0"),
+            ("trades", "roi_pct", "REAL NOT NULL DEFAULT 0.0"),
+            ("trades", "slippage", "REAL NOT NULL DEFAULT 0.0"),
+            ("trades", "holding_duration_s", "REAL"),
         ]
+
         for table, col, col_type in migrations:
             try:
                 table_info = await self.fetch_all(f"PRAGMA table_info({table})")
