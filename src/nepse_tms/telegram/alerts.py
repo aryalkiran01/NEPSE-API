@@ -145,6 +145,9 @@ class AlertNotifier:
     async def on_reconciliation(self, details: str) -> bool:
         return await self.send_alert_async("RECONCILIATION", f"Reconciliation state report:\n{details}")
 
+    async def on_reconciliation_failure(self, reason: str) -> bool:
+        return await self.send_alert_async("RECONCILIATION_FAILURE", f"Reconciliation FAILED!\nReason: {reason}")
+
     async def on_kill_switch(self, state_name: str, triggered_by: str = "User") -> bool:
         return await self.send_alert_async(
             "KILL_SWITCH", f"Global Kill Switch state changed to <b>{state_name}</b> by {triggered_by}."
@@ -155,3 +158,25 @@ class AlertNotifier:
             "CIRCUIT_BREAKER",
             f"⚡ Circuit Breaker TRIPPED! Experienced {failure_count} failures in {window_sec}s. Automated trading halted!",
         )
+
+    async def on_automation_disabled(self, reason: str) -> bool:
+        return await self.send_alert_async("AUTOMATION_DISABLED", f"🛑 Automated trading DISABLED!\nReason: {reason}")
+
+    async def on_automation_resumed(self, reason: str) -> bool:
+        return await self.send_alert_async("AUTOMATION_RESUMED", f"🟢 Automated trading RESUMED.\nDetails: {reason}")
+
+    async def on_tms_disconnected(self, reason: str) -> bool:
+        return await self.send_alert_async("TMS_DISCONNECTED", f"🔴 TMS Disconnected!\nReason: {reason}")
+
+    async def on_market_data_stale(self, reason: str) -> bool:
+        return await self.send_alert_async("MARKET_DATA_STALE", f"⚠️ Market Data Stale / Unsafe!\nReason: {reason}")
+
+    async def on_database_failure(self, reason: str) -> bool:
+        return await self.send_alert_async("DATABASE_FAILURE", f"🚨 Database Failure Detected!\nReason: {reason}")
+
+    async def on_repeated_execution_failures(self, count: int, reason: str) -> bool:
+        return await self.send_alert_async(
+            "REPEATED_EXECUTION_FAILURES",
+            f"⚡ Repeated Execution Failures ({count} consecutive errors)!\nReason: {reason}",
+        )
+

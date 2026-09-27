@@ -68,6 +68,31 @@ class RiskEngine:
         self.current_daily_loss: float = 0.0
         self.daily_trade_count: int = 0
         self.executed_intents: Set[str] = set()
+        self.automation_disable_reason: Optional[str] = None
+        self.market_data_fresh: bool = True
+        self.database_healthy: bool = True
+
+    @property
+    def automation_enabled(self) -> bool:
+        return self.config.automation_enabled and self.market_data_fresh and self.database_healthy and self.tms_connection_healthy
+
+    @automation_enabled.setter
+    def automation_enabled(self, val: bool) -> None:
+        self.config.automation_enabled = val
+        if not val and not self.automation_disable_reason:
+            self.automation_disable_reason = "Manual / System disable"
+
+    def disable_automation(self, reason: str = "Unspecified") -> None:
+        """Disable automated trading with explicit reason."""
+        self.config.automation_enabled = False
+        self.automation_disable_reason = reason
+        logger.warning("Automated trading DISABLED: %s", reason)
+
+    def enable_automation(self, reason: str = "Explicit resume") -> None:
+        """Enable automated trading."""
+        self.config.automation_enabled = True
+        self.automation_disable_reason = None
+        logger.info("Automated trading ENABLED: %s", reason)
 
     def set_kill_switch(self, state: KillSwitchState) -> None:
         """Set global kill switch state."""

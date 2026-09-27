@@ -8,9 +8,11 @@ from enum import Enum
 class HealthStatus(str, Enum):
     """Subsystem and System Health Status."""
 
-    ONLINE = "ONLINE"
+    HEALTHY = "HEALTHY"
+    ONLINE = "HEALTHY"
     DEGRADED = "DEGRADED"
-    OFFLINE = "OFFLINE"
+    UNHEALTHY = "UNHEALTHY"
+    OFFLINE = "UNHEALTHY"
 
 
 class StructuredEventType(str, Enum):
@@ -30,3 +32,8 @@ class StructuredEventType(str, Enum):
     RECONCILIATION = "RECONCILIATION"
     KILL_SWITCH = "KILL_SWITCH"
     CIRCUIT_BREAKER = "CIRCUIT_BREAKER"
+    HEALTH_CHANGE = "HEALTH_CHANGE"
+    WATCHDOG_ALERT = "WATCHDOG_ALERT"
+    DATABASE_FAILURE = "DATABASE_FAILURE"
+    TMS_FAILURE = "TMS_FAILURE"
+    MARKET_DATA_FAILURE = "MARKET_DATA_FAILURE"

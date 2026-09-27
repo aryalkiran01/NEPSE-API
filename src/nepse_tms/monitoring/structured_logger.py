@@ -27,19 +27,67 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from nepse_tms.monitoring.enums import StructuredEventType
 
 logger = logging.getLogger("nepse_tms.monitoring.structured_events")
 
+# Patterns for secret keys and string redactions
+SENSITIVE_KEY_PATTERNS = re.compile(
+    r"(password|pass|pwd|token|bot_token|access_token|refresh_token|cookie|cookies|session|xsrf|csrf|secret|client_secret|authorization|auth|credential|credentials)",
+    re.IGNORECASE,
+)
+
+TELEGRAM_TOKEN_REGEX = re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b")
+KV_SECRET_REGEX = re.compile(
+    r"(?i)\b(password|pass|token|bot_token|cookie|secret|auth|authorization)=([^\s&;]+)"
+)
+BEARER_TOKEN_REGEX = re.compile(r"(?i)\b(bearer\s+)([a-zA-Z0-9\.\-_]+)")
+
+
+def redact_secrets(val: Any) -> Any:
+    """
+    Recursively sanitize dictionaries, lists, tuples, and strings to strip secret credentials.
+    """
+    if isinstance(val, dict):
+        sanitized = {}
+        for k, v in val.items():
+            if SENSITIVE_KEY_PATTERNS.search(str(k)):
+                sanitized[k] = "[REDACTED]"
+            else:
+                sanitized[k] = redact_secrets(v)
+        return sanitized
+    elif isinstance(val, (list, tuple, set)):
+        items = [redact_secrets(item) for item in val]
+        return type(val)(items) if not isinstance(val, set) else set(items)
+    elif isinstance(val, str):
+        # Redact known string patterns
+        s = TELEGRAM_TOKEN_REGEX.sub("[REDACTED_BOT_TOKEN]", val)
+        s = KV_SECRET_REGEX.sub(r"\1=[REDACTED]", s)
+        s = BEARER_TOKEN_REGEX.sub(r"\1[REDACTED]", s)
+        return s
+    return val
+
+
+class RedactingFilter(logging.Filter):
+    """Logging filter that redacts secrets from log messages."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = redact_secrets(record.msg)
+        if record.args:
+            record.args = redact_secrets(record.args)
+        return True
+
 
 @dataclass
 class StructuredEvent:
-    """High-speed structured event object."""
+    """High-speed structured event object with automatic secret redaction."""
 
     event_type: StructuredEventType
     timestamp_ns: int = field(default_factory=time.perf_counter_ns)
@@ -55,7 +103,7 @@ class StructuredEvent:
             "symbol": self.symbol,
             "strategy_id": self.strategy_id,
             "execution_id": self.execution_id,
-            "details": self.details,
+            "details": redact_secrets(self.details),
         }
 
     def to_json(self) -> str:
@@ -89,15 +137,16 @@ class StructuredLogger:
         **details: Any,
     ) -> StructuredEvent:
         """
-        Hot path O(1) non-blocking event emission.
+        Hot path O(1) non-blocking event emission. Automatically redacts secrets.
         """
+        sanitized_details = redact_secrets(details)
         evt = StructuredEvent(
             event_type=event_type,
             timestamp_ns=time.perf_counter_ns(),
             symbol=symbol,
             strategy_id=strategy_id,
             execution_id=execution_id,
-            details=details,
+            details=sanitized_details,
         )
         self._buffer.append(evt)
         return evt
@@ -111,7 +160,7 @@ class StructuredLogger:
         self._buffer.clear()
 
     # -----------------------------------------------------------------
-    # Helper Methods for standard 14 Event Types
+    # Helper Methods for standard Event Types
     # -----------------------------------------------------------------
 
     def log_login(self, username: str, success: bool, client_id: Optional[int] = None) -> StructuredEvent:
@@ -249,3 +298,4 @@ class StructuredLogger:
 
     def stop(self) -> None:
         self._running = False
+

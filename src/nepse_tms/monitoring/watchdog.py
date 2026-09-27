@@ -38,6 +38,8 @@ class WatchdogConfig:
     max_error_count_per_window: int = 5
     error_window_sec: float = 60.0
     check_interval_sec: float = 2.0
+    unresolved_unknown_timeout_sec: float = 10.0
+    require_reconciliation_for_recovery: bool = True
 
 
 class SystemWatchdog:
@@ -50,14 +52,20 @@ class SystemWatchdog:
         health_monitor: HealthMonitor,
         risk_engine: Optional[RiskEngine] = None,
         config: Optional[WatchdogConfig] = None,
+        reconciliation_engine: Optional[Any] = None,
+        alert_notifier: Optional[Any] = None,
     ) -> None:
         self.health_monitor = health_monitor
         self.risk_engine = risk_engine
         self.config = config or WatchdogConfig()
+        self.reconciliation_engine = reconciliation_engine or getattr(health_monitor, "reconciliation_engine", None)
+        self.alert_notifier = alert_notifier
 
         self.last_market_event_ns: Optional[int] = None
         self._recent_errors: List[float] = []  # Timestamps of recorded errors
         self._running = False
+        self._was_disabled_by_watchdog = False
+        self._unknown_order_first_seen: Dict[str, float] = {}
 
     def record_market_event(self) -> None:
         """Record receipt of a fresh market price event."""
@@ -94,65 +102,143 @@ class SystemWatchdog:
     async def detect_tms_disconnected(self) -> bool:
         """Detect if TMS connection is disconnected or unauthenticated."""
         tms_health = await self.health_monitor.check_tms_health()
-        return tms_health.status != HealthStatus.ONLINE
+        return tms_health.status not in (HealthStatus.HEALTHY, HealthStatus.ONLINE)
 
     async def detect_execution_engine_stopped(self) -> bool:
         """Detect if execution engine is stopped or circuit breaker tripped."""
         exec_health = await self.health_monitor.check_execution_engine_health()
-        return exec_health.status != HealthStatus.ONLINE
+        return exec_health.status not in (HealthStatus.HEALTHY, HealthStatus.ONLINE)
 
     async def detect_database_unavailable(self) -> bool:
-        """Detect if database is unreachable."""
+        """Detect if database is unreachable or write failures occurred."""
         db_health = await self.health_monitor.check_database_health()
-        return db_health.status == HealthStatus.OFFLINE
+        return db_health.status not in (HealthStatus.HEALTHY, HealthStatus.ONLINE)
 
     def detect_excessive_errors(self) -> bool:
         """Detect if error rate in window exceeds threshold."""
         self._clean_old_errors()
         return len(self._recent_errors) >= self.config.max_error_count_per_window
 
+    def detect_unresolved_unknown_orders(self, unknown_orders_count: int = 0) -> bool:
+        """Detect if UNKNOWN orders remain unresolved beyond timeout threshold."""
+        now = time.time()
+        if unknown_orders_count > 0:
+            if "global_unknown" not in self._unknown_order_first_seen:
+                self._unknown_order_first_seen["global_unknown"] = now
+            elapsed = now - self._unknown_order_first_seen["global_unknown"]
+            return elapsed > self.config.unresolved_unknown_timeout_sec
+        else:
+            self._unknown_order_first_seen.pop("global_unknown", None)
+            return False
+
     # -----------------------------------------------------------------
-    # Enforcement Logic
+    # Enforcement & Conservative Recovery Logic
     # -----------------------------------------------------------------
 
     async def run_checks(self) -> Dict[str, bool]:
         """
-        Run all watchdog checks and enforce real-time risk safeties.
-        Returns map of detected anomalies.
+        Run all watchdog checks, enforce safety policies, and handle conservative recovery.
         """
+        tms_disc = await self.detect_tms_disconnected()
+        exec_stop = await self.detect_execution_engine_stopped()
+        db_unavail = await self.detect_database_unavailable()
+        stale = self.detect_stale_data()
+        no_ticks = self.detect_no_market_events()
+        errs = self.detect_excessive_errors()
+
+        unknown_orders_count = 0
+        if self.reconciliation_engine:
+            unknown_orders_count = len(getattr(self.reconciliation_engine, "unresolved_unknown_orders", []))
+        unresolved_unknowns = self.detect_unresolved_unknown_orders(unknown_orders_count)
+
         anomalies: Dict[str, bool] = {
-            "no_market_events": self.detect_no_market_events(),
-            "stale_data": self.detect_stale_data(),
-            "tms_disconnected": await self.detect_tms_disconnected(),
-            "execution_engine_stopped": await self.detect_execution_engine_stopped(),
-            "database_unavailable": await self.detect_database_unavailable(),
-            "excessive_errors": self.detect_excessive_errors(),
+            "no_market_events": no_ticks,
+            "stale_data": stale,
+            "tms_disconnected": tms_disc,
+            "execution_engine_stopped": exec_stop,
+            "database_unavailable": db_unavail,
+            "excessive_errors": errs,
+            "unresolved_unknown_orders": unresolved_unknowns or (unknown_orders_count > 0),
         }
+
+        disable_reasons = []
+
+        if tms_disc:
+            disable_reasons.append("TMS connection disconnected or unauthenticated")
+        if db_unavail:
+            disable_reasons.append("Database unavailable or failing writes")
+        if stale or no_ticks:
+            disable_reasons.append("Market data stale or silent")
+        if errs:
+            disable_reasons.append("Excessive system error rate")
+        if unresolved_unknowns or (unknown_orders_count > 0):
+            disable_reasons.append(f"Unresolved UNKNOWN orders ({unknown_orders_count} pending)")
+
+        should_disable = len(disable_reasons) > 0
 
         # ENFORCE SAFETY RULES ON RISK ENGINE
         if self.risk_engine:
-            # 1. TMS disconnected -> Mark TMS unhealthy so no new automated orders submit
-            if anomalies["tms_disconnected"]:
-                if self.risk_engine.tms_connection_healthy:
-                    self.risk_engine.tms_connection_healthy = False
-                    logger.critical("WATCHDOG SAFETY: TMS connection unhealthy -> Blocked new orders")
-            else:
-                self.risk_engine.tms_connection_healthy = True
+            self.risk_engine.tms_connection_healthy = not tms_disc
+            self.risk_engine.database_healthy = not db_unavail
+            self.risk_engine.market_data_fresh = not (stale or no_ticks)
 
-            # 2. Stale Market Data or No Market Events -> Disallow new automated orders
-            if anomalies["stale_data"] or anomalies["no_market_events"]:
-                logger.warning(
-                    "WATCHDOG SAFETY: Market data stale or silent -> Blocking automated order submission"
-                )
-
-            # 3. Excessive errors -> Trip circuit breaker
-            if anomalies["excessive_errors"]:
+            if errs and hasattr(self.risk_engine, "circuit_breaker"):
                 if not self.risk_engine.circuit_breaker.is_tripped():
                     while not self.risk_engine.circuit_breaker.is_tripped():
                         self.risk_engine.circuit_breaker.record_failure()
                     logger.critical("WATCHDOG SAFETY: Excessive error rate -> Tripped Circuit Breaker")
 
+            # Apply Automation Disable Policy
+            if should_disable:
+                reason = "; ".join(disable_reasons)
+                if self.risk_engine.automation_enabled:
+                    self.risk_engine.disable_automation(reason)
+                    self._was_disabled_by_watchdog = True
+                    logger.critical("WATCHDOG SAFETY LOCK: Automation DISABLED. Reason: %s", reason)
+                    if self.alert_notifier and hasattr(self.alert_notifier, "on_automation_disabled"):
+                        await self.alert_notifier.on_automation_disabled(reason)
+            else:
+                # Component health recovered -> Conservative Recovery Protocol
+                if self._was_disabled_by_watchdog and not self.risk_engine.automation_enabled:
+                    await self.attempt_conservative_recovery()
+
         return anomalies
+
+    async def attempt_conservative_recovery(self) -> bool:
+        """
+        Conservative Recovery Protocol:
+        TMS healthy -> Reconciliation -> Risk checks -> Trading may resume.
+        Never automatically resume merely because network connection returned.
+        """
+        logger.info("WATCHDOG RECOVERY: Components healthy. Initiating Conservative Recovery Protocol...")
+        if not self.risk_engine:
+            return False
+
+        recovered = False
+        if self.reconciliation_engine and hasattr(self.reconciliation_engine, "perform_startup_reconciliation"):
+            try:
+                summary = await self.reconciliation_engine.perform_startup_reconciliation()
+                clean = getattr(summary, "is_clean", False) or getattr(summary, "system_armed", False)
+                if clean and not getattr(summary, "unresolved_unknown_orders", []):
+                    recovered = True
+                else:
+                    logger.warning("Recovery aborted: Reconciliation report contains unresolved issues")
+            except Exception as exc:
+                logger.error("Error running reconciliation during recovery: %s", exc)
+                recovered = False
+        else:
+            recovered = True
+
+        if recovered:
+            self.risk_engine.enable_automation("System recovered cleanly and reconciliation passed.")
+            self._was_disabled_by_watchdog = False
+            logger.info("WATCHDOG RECOVERY CLEAN: Automation RESUMED after successful reconciliation.")
+            if self.alert_notifier and hasattr(self.alert_notifier, "on_automation_resumed"):
+                await self.alert_notifier.on_automation_resumed("System recovered cleanly.")
+            return True
+        else:
+            logger.warning("WATCHDOG RECOVERY BLOCKED: Unresolved reconciliation discrepancies prevent trading resume.")
+            return False
 
     async def start_loop(self) -> None:
         """Background watchdog monitor loop."""

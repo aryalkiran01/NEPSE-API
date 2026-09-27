@@ -216,13 +216,20 @@ def format_alert(alert_type: str, details: str) -> str:
         "REJECTION": "❌",
         "UNKNOWN_ORDER": "⚠️",
         "RECONCILIATION": "🔄",
+        "RECONCILIATION_FAILURE": "❌",
         "KILL_SWITCH": "🚨",
         "CIRCUIT_BREAKER": "⚡",
         "TMS_CONNECTED": "🟢",
         "TMS_DISCONNECTED": "🔴",
+        "AUTOMATION_DISABLED": "🛑",
+        "AUTOMATION_RESUMED": "🟢",
+        "MARKET_DATA_STALE": "⚠️",
+        "DATABASE_FAILURE": "🚨",
+        "REPEATED_EXECUTION_FAILURES": "⚡",
     }
     emoji = emoji_map.get(alert_type.upper(), "🔔")
     return f"<b>{emoji} ALERT: {alert_type.upper()}</b>\n\n{details}"
+
 
 
 def format_system_status(
