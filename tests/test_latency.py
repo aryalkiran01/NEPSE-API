@@ -1,6 +1,5 @@
 
-from __future__ import annotations
-
+import os
 import time
 import statistics
 
@@ -11,10 +10,9 @@ from nepse_tms import TmsClient
 # TMS 57 CONFIGURATION
 # ============================================================
 
-TMS_URL = "https://tms57.nepsetms.com.np"
-
-USERNAME = "20220525238"
-PASSWORD = "Dilip@12345"
+TMS_URL = os.environ.get("TMS_URL", "https://tms57.nepsetms.com.np")
+USERNAME = os.environ.get("TMS_USERNAME", "")
+PASSWORD = os.environ.get("TMS_PASSWORD", "")
 
 
 SYMBOL = "NBF3"
