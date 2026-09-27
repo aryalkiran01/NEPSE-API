@@ -87,6 +87,20 @@ class Database:
             ("trades", "roi_pct", "REAL NOT NULL DEFAULT 0.0"),
             ("trades", "slippage", "REAL NOT NULL DEFAULT 0.0"),
             ("trades", "holding_duration_s", "REAL"),
+            ("latency_events", "symbol", "TEXT"),
+            ("latency_events", "trading_mode", "TEXT NOT NULL DEFAULT 'LIVE'"),
+            ("latency_events", "provider", "TEXT"),
+            ("latency_events", "broker", "TEXT"),
+            ("latency_events", "outcome", "TEXT NOT NULL DEFAULT 'SUCCESS'"),
+            ("latency_events", "t0_market_recv_ns", "INTEGER"),
+            ("latency_events", "t1_trigger_ns", "INTEGER"),
+            ("latency_events", "t2_strategy_done_ns", "INTEGER"),
+            ("latency_events", "t3_risk_done_ns", "INTEGER"),
+            ("latency_events", "t4_exec_start_ns", "INTEGER"),
+            ("latency_events", "t5_tms_req_ns", "INTEGER"),
+            ("latency_events", "t6_tms_resp_ns", "INTEGER"),
+            ("latency_events", "t7_order_confirmed_ns", "INTEGER"),
+            ("latency_events", "t8_fill_obs_ns", "INTEGER"),
         ]
 
         for table, col, col_type in migrations:

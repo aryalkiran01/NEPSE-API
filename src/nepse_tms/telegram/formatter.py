@@ -400,3 +400,50 @@ def format_active_strategies_ui(strategies: List[Dict[str, Any]]) -> str:
         lines.append(f"• <b>{sid}</b> ({sym}): Entry Rs. {entry:.1f} | Status: <i>{status}</i>")
 
     return "\n".join(lines)
+
+
+def format_latency_report(summary: Dict[str, Dict[str, Any]], trading_mode: str = "LIVE") -> str:
+    """
+    Format execution latency analytics summary into structured Telegram UI report.
+    """
+    total_stats = summary.get("total", {})
+    count = int(total_stats.get("count", 0))
+
+    lines = [
+        f"⚡ <b>EXECUTION LATENCY (Mode: {trading_mode.upper()})</b>",
+        "────────────────────",
+        f"<b>Samples:</b> {count:,}",
+        "",
+    ]
+
+    if count == 0:
+        lines.append("<i>No latency measurements recorded yet.</i>")
+        return "\n".join(lines)
+
+    segments = [
+        ("Detection", summary.get("detection", {})),
+        ("Strategy", summary.get("strategy", {})),
+        ("Risk", summary.get("risk", {})),
+        ("TMS Request", summary.get("tms_network", {})),
+        ("Total Application", summary.get("total", {})),
+    ]
+
+    for label, stats in segments:
+        if not stats or not stats.get("has_sufficient_samples", True):
+            lines.extend([
+                f"<b>{label}</b>",
+                "<i>Insufficient sample data (N < 5)</i>",
+                "",
+            ])
+        else:
+            lines.extend([
+                f"<b>{label}</b>",
+                f"P50:  {stats.get('median', 0.0):.1f} ms",
+                f"P95:  {stats.get('p95', 0.0):.1f} ms",
+                f"P99:  {stats.get('p99', 0.0):.1f} ms",
+                "",
+            ])
+
+    lines.append("⚠️ <i>Empirical measurements recorded via nanosecond high-resolution timer. No execution speed guaranteed.</i>")
+    return "\n".join(lines)
+

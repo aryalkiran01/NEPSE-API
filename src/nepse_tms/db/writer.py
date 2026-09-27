@@ -996,6 +996,52 @@ class AsyncDatabaseWriter:
             logger.error("Failed to fetch today's P&L: %s", exc)
             return {}
 
+    async def record_latency_event(
+        self,
+        execution_id: str,
+        trigger_timestamp_ns: int | None = None,
+        risk_completion_ns: int | None = None,
+        request_timestamp_ns: int | None = None,
+        response_timestamp_ns: int | None = None,
+        total_hot_path_ns: int | None = None,
+        total_hot_path_ms: float | None = None,
+        prep_latency_ns: int | None = None,
+        network_latency_ns: int | None = None,
+        symbol: str | None = None,
+        trading_mode: str | None = "LIVE",
+        provider: str | None = None,
+        broker: str | None = None,
+        outcome: str | None = "SUCCESS",
+    ) -> int:
+        try:
+            return await self.db.execute_insert(
+                """INSERT INTO latency_events
+                   (execution_id, trigger_timestamp_ns, risk_completion_ns,
+                    request_timestamp_ns, response_timestamp_ns, total_hot_path_ns,
+                    total_hot_path_ms, prep_latency_ns, network_latency_ns,
+                    symbol, trading_mode, provider, broker, outcome)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    execution_id,
+                    trigger_timestamp_ns,
+                    risk_completion_ns,
+                    request_timestamp_ns,
+                    response_timestamp_ns,
+                    total_hot_path_ns,
+                    total_hot_path_ms,
+                    prep_latency_ns,
+                    network_latency_ns,
+                    symbol,
+                    trading_mode,
+                    provider,
+                    broker,
+                    outcome,
+                ),
+            )
+        except Exception as exc:
+            logger.error("Failed to record latency event %s: %s", execution_id, exc)
+            return 0
+
     async def get_recent_latency_events(self, limit: int = 50) -> list[dict[str, Any]]:
         """Fetch recent latency events for monitoring."""
         try:

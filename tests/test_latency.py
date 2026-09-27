@@ -32,29 +32,29 @@ def test_timestamp_ordering_validation() -> None:
         execution_id="EXEC-1",
         t0_market_recv_ns=t0,
         t1_trigger_ns=t1,
-        t2_risk_done_ns=t2,
-        t3_req_start_ns=t3,
-        t4_resp_recv_ns=t4,
-        t5_order_obs_ns=t5,
-        t6_fill_obs_ns=t6,
+        t3_risk_done_ns=t2,
+        t5_tms_req_ns=t3,
+        t6_tms_resp_ns=t4,
+        t7_order_confirmed_ns=t5,
+        t8_fill_obs_ns=t6,
     )
 
     assert metrics.validate_ordering() is True
 
     # Derived latencies test
     assert metrics.detection_latency_ns == 100_000  # T1 - T0
-    assert metrics.decision_latency_ns == 100_000   # T2 - T1
-    assert metrics.api_network_latency_ns == 9_700_000  # T4 - T3
+    assert metrics.decision_latency_ns == 100_000   # T3 - T1
+    assert metrics.api_network_latency_ns == 9_700_000  # T6 - T5
     assert metrics.tms_response_latency_ns == 9_700_000
-    assert metrics.order_confirmation_latency_ns == 500_000  # T5 - T4
-    assert metrics.fill_latency_ns == 1_500_000  # T6 - T5
-    assert metrics.total_latency_ns == 12_000_000  # T6 - T0
+    assert metrics.order_confirmation_latency_ns == 500_000  # T7 - T6
+    assert metrics.fill_latency_ns == 1_500_000  # T8 - T7
+    assert metrics.total_latency_ns == 10_000_000  # T6 - T0
 
     # Millisecond conversions
     assert metrics.detection_latency_ms == 0.1
     assert metrics.decision_latency_ms == 0.1
     assert metrics.api_network_latency_ms == 9.7
-    assert metrics.total_latency_ms == 12.0
+    assert metrics.total_latency_ms == 10.0
 
 
 def test_invalid_timestamp_ordering() -> None:
@@ -68,9 +68,9 @@ def test_invalid_timestamp_ordering() -> None:
         execution_id="EXEC-BAD",
         t0_market_recv_ns=t0,
         t1_trigger_ns=t1,
-        t2_risk_done_ns=t2,
-        t3_req_start_ns=t3,
-        t4_resp_recv_ns=t4,
+        t3_risk_done_ns=t2,
+        t5_tms_req_ns=t3,
+        t6_tms_resp_ns=t4,
     )
 
     assert metrics.validate_ordering() is False
@@ -156,9 +156,9 @@ async def test_latency_analytics_summary_and_db(tmp_path) -> None:
             execution_id=f"EXEC-{i}",
             t0_market_recv_ns=t0,
             t1_trigger_ns=t1,
-            t2_risk_done_ns=t2,
-            t3_req_start_ns=t3,
-            t4_resp_recv_ns=t4,
+            t3_risk_done_ns=t2,
+            t5_tms_req_ns=t3,
+            t6_tms_resp_ns=t4,
         )
         analytics.record_metrics(m)
 
