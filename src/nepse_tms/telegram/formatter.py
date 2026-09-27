@@ -15,6 +15,182 @@ def format_main_menu_text() -> str:
     )
 
 
+def get_control_hub_keyboard() -> Dict[str, Any]:
+    """Return inline keyboard markup for Telegram Control Hub."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "📊 Market", "callback_data": "/market"},
+                {"text": "🔥 Hot Stocks", "callback_data": "/hot"},
+            ],
+            [
+                {"text": "🔎 Scrip", "callback_data": "/scrip GCIL"},
+                {"text": "📈 Signals", "callback_data": "/signals GCIL"},
+            ],
+            [
+                {"text": "🟢 BUY", "callback_data": "/buy"},
+                {"text": "🔴 SELL", "callback_data": "/sell"},
+            ],
+            [
+                {"text": "💼 Portfolio", "callback_data": "/portfolio"},
+                {"text": "📋 Orders", "callback_data": "/orders"},
+            ],
+            [
+                {"text": "⚙️ TMS Account", "callback_data": "/tms"},
+                {"text": "⚙️ Settings", "callback_data": "/status"},
+            ],
+            [
+                {"text": "❓ Help", "callback_data": "/help"},
+            ],
+        ]
+    }
+
+
+def get_tms_account_keyboard() -> Dict[str, Any]:
+    """Return keyboard markup for TMS Account settings view."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔐 Test Connection", "callback_data": "/tms_test"},
+            ],
+            [
+                {"text": "✏️ Update Credentials", "callback_data": "/tms_update"},
+                {"text": "🗑 Clear Credentials", "callback_data": "/tms_clear"},
+            ],
+            [
+                {"text": "⬅️ Back", "callback_data": "/start"},
+            ],
+        ]
+    }
+
+
+def get_order_input_keyboard(side: str = "BUY") -> Dict[str, Any]:
+    """Return keyboard markup for interactive order price selection."""
+    cmd_prefix = side.lower()
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "📈 Market Price", "callback_data": f"/{cmd_prefix}_mkt"},
+                {"text": "✏️ Enter Price", "callback_data": f"/{cmd_prefix}_price"},
+            ],
+            [
+                {"text": "❌ Cancel", "callback_data": "/cancel"},
+            ],
+        ]
+    }
+
+
+def get_order_confirmation_keyboard(token_id: str, is_live: bool = False, side: str = "BUY") -> Dict[str, Any]:
+    """Return confirmation keyboard with single-use token callback."""
+    confirm_text = f"⚠️ CONFIRM REAL {side.upper()}" if is_live else f"✅ CONFIRM {side.upper()}"
+    return {
+        "inline_keyboard": [
+            [
+                {"text": confirm_text, "callback_data": f"/confirm_order {token_id}"},
+                {"text": "❌ CANCEL", "callback_data": "/cancel"},
+            ]
+        ]
+    }
+
+
+def format_tms_account_settings(
+    tms_id: Optional[str] = None,
+    username: Optional[str] = None,
+    has_password: bool = False,
+    connection_status: str = "NOT CONNECTED",
+) -> str:
+    pass_display = "••••••••" if has_password else "<i>Not Configured</i>"
+    user_display = username if username else "<i>Not Configured</i>"
+    id_display = tms_id if tms_id else "<i>Not Configured</i>"
+
+    lines = [
+        "🔐 <b>TMS ACCOUNT</b>",
+        "────────────────────",
+    ]
+
+    if not has_password and not username and not tms_id:
+        lines.extend([
+            "🔴 <b>TMS NOT CONFIGURED</b>",
+            "",
+            "<i>Please configure your TMS credentials before LIVE trading.</i>",
+            "",
+        ])
+
+    lines.extend([
+        f"<b>TMS ID:</b> {id_display}",
+        f"<b>Username:</b> {user_display}",
+        f"<b>Password:</b> {pass_display}",
+        "",
+        f"<b>Connection:</b> {connection_status}",
+    ])
+
+    return "\n".join(lines)
+
+
+def format_buy_order_terminal(
+    configured: bool = True,
+    symbol: Optional[str] = None,
+    quantity: Optional[int] = None,
+    price: Optional[float] = None,
+) -> str:
+    if not configured:
+        return "\n".join([
+            "🟢 <b>BUY ORDER TERMINAL</b>",
+            "────────────────────",
+            "Enter:",
+            "• TMS ID",
+            "• TMS Username",
+            "• TMS Password",
+            "• Scrip Symbol",
+            "• Quantity",
+            "• Price",
+            "",
+            "<i>Configure TMS via /tms or submit order directly: /buy &lt;SYM&gt; &lt;QTY&gt; [PRICE]</i>",
+        ])
+    sym_str = symbol if symbol else "[enter symbol]"
+    qty_str = str(quantity) if quantity else "[enter quantity]"
+    prc_str = f"Rs. {price:.2f}" if price else "[enter price]"
+    return "\n".join([
+        "🟢 <b>BUY ORDER</b>",
+        "────────────────",
+        f"<b>Symbol:</b> {sym_str}",
+        f"<b>Quantity:</b> {qty_str}",
+        f"<b>Price:</b> {prc_str}",
+    ])
+
+
+def format_sell_order_terminal(
+    configured: bool = True,
+    symbol: Optional[str] = None,
+    quantity: Optional[int] = None,
+    price: Optional[float] = None,
+) -> str:
+    if not configured:
+        return "\n".join([
+            "🔴 <b>SELL ORDER TERMINAL</b>",
+            "────────────────────",
+            "Enter:",
+            "• TMS ID",
+            "• TMS Username",
+            "• TMS Password",
+            "• Scrip Symbol",
+            "• Quantity",
+            "• Price",
+            "",
+            "<i>Configure TMS via /tms or submit order directly: /sell &lt;SYM&gt; &lt;QTY&gt; &lt;PRICE&gt;</i>",
+        ])
+    sym_str = symbol if symbol else "[enter symbol]"
+    qty_str = str(quantity) if quantity else "[enter quantity]"
+    prc_str = f"Rs. {price:.2f}" if price else "[enter price]"
+    return "\n".join([
+        "🔴 <b>SELL ORDER</b>",
+        "────────────────",
+        f"<b>Symbol:</b> {sym_str}",
+        f"<b>Quantity:</b> {qty_str}",
+        f"<b>Price:</b> {prc_str}",
+    ])
+
+
 def format_account_dashboard(
     connected: bool,
     account_id: str,
@@ -102,6 +278,90 @@ def format_live_market(
     ])
 
 
+def format_hot_stocks(scan_result: Dict[str, Any]) -> str:
+    is_open = scan_result.get("is_market_open", False)
+    header_note = "🟢 Based on current market data" if is_open else "📅 Based on latest completed trading session"
+
+    buy_stocks: List[Any] = scan_result.get("buy_stocks", [])
+    sell_stocks: List[Any] = scan_result.get("sell_stocks", [])
+    valid_count = scan_result.get("valid_scanned", 0)
+
+    lines = [
+        "🔥 <b>TOP 10 HOT BUY STOCKS</b>",
+        "━━━━━━━━━━━━━━━━",
+        f"<i>{header_note}</i>",
+        "",
+    ]
+
+    if not buy_stocks:
+        lines.append("<i>No stocks currently meet the minimum genuine historical data requirements.</i>\n")
+    else:
+        for idx, item in enumerate(buy_stocks, 1):
+            sym = getattr(item, "symbol", item.get("symbol", "N/A") if isinstance(item, dict) else "N/A")
+            score = getattr(item, "score", item.get("score", 0.0) if isinstance(item, dict) else 0.0)
+            ltp = getattr(item, "ltp", item.get("ltp", 0.0) if isinstance(item, dict) else 0.0)
+            rsi = getattr(item, "rsi", item.get("rsi", None) if isinstance(item, dict) else None)
+            rsi_dir = getattr(item, "rsi_direction", item.get("rsi_direction", "") if isinstance(item, dict) else "")
+            macd = getattr(item, "macd_status", item.get("macd_status", "N/A") if isinstance(item, dict) else "N/A")
+            trend = getattr(item, "price_trend", item.get("price_trend", "N/A") if isinstance(item, dict) else "N/A")
+            vol_pct = getattr(item, "volume_vs_avg_pct", item.get("volume_vs_avg_pct", None) if isinstance(item, dict) else None)
+
+            rsi_str = f"{rsi:.1f} {rsi_dir}".strip() if rsi is not None else "Insufficient Data"
+            vol_str = f"{vol_pct:+.1f}% vs avg" if vol_pct is not None else "Insufficient Data"
+
+            lines.extend([
+                f"{idx}. <b>{sym}</b> — Buy Score: {score:.0f}/100",
+                f"   LTP: Rs. {ltp:.1f}",
+                f"   RSI: {rsi_str}",
+                f"   MACD: {macd}",
+                f"   Trend: {trend}",
+                f"   Volume: {vol_str}",
+                "",
+            ])
+
+        if len(buy_stocks) < 10 and valid_count < 10:
+            lines.append(f"<i>Only {len(buy_stocks)} stock(s) currently meet the minimum data requirements.</i>\n")
+
+    lines.extend([
+        "🔻 <b>TOP 10 HOT SELL STOCKS</b>",
+        "━━━━━━━━━━━━━━━━",
+        f"<i>{header_note}</i>",
+        "",
+    ])
+
+    if not sell_stocks:
+        lines.append("<i>No stocks currently meet the minimum genuine historical data requirements.</i>")
+
+    else:
+        for idx, item in enumerate(sell_stocks, 1):
+            sym = getattr(item, "symbol", item.get("symbol", "N/A") if isinstance(item, dict) else "N/A")
+            score = getattr(item, "score", item.get("score", 0.0) if isinstance(item, dict) else 0.0)
+            ltp = getattr(item, "ltp", item.get("ltp", 0.0) if isinstance(item, dict) else 0.0)
+            rsi = getattr(item, "rsi", item.get("rsi", None) if isinstance(item, dict) else None)
+            rsi_dir = getattr(item, "rsi_direction", item.get("rsi_direction", "") if isinstance(item, dict) else "")
+            macd = getattr(item, "macd_status", item.get("macd_status", "N/A") if isinstance(item, dict) else "N/A")
+            trend = getattr(item, "price_trend", item.get("price_trend", "N/A") if isinstance(item, dict) else "N/A")
+            vol_pct = getattr(item, "volume_vs_avg_pct", item.get("volume_vs_avg_pct", None) if isinstance(item, dict) else None)
+
+            rsi_str = f"{rsi:.1f} {rsi_dir}".strip() if rsi is not None else "Insufficient Data"
+            vol_str = f"{vol_pct:+.1f}% vs avg" if vol_pct is not None else "Insufficient Data"
+
+            lines.extend([
+                f"{idx}. <b>{sym}</b> — Sell Score: {score:.0f}/100",
+                f"   LTP: Rs. {ltp:.1f}",
+                f"   RSI: {rsi_str}",
+                f"   MACD: {macd}",
+                f"   Trend: {trend}",
+                f"   Volume: {vol_str}",
+                "",
+            ])
+
+        if len(sell_stocks) < 10 and valid_count < 10:
+            lines.append(f"<i>Only {len(sell_stocks)} stock(s) currently meet the minimum data requirements.</i>")
+
+    return "\n".join(lines)
+
+
 def format_top_turnover(items: List[Dict[str, Any]]) -> str:
     if not items:
         items = [
@@ -162,15 +422,30 @@ def format_scrip_details(
     ]
 
     if tech_report:
+        rsi_val = getattr(tech_report, "rsi", None)
+        rsi_str = f"{rsi_val:.1f}" if rsi_val is not None else "Insufficient Data"
+
+        macd_str = getattr(tech_report, "macd_status", "Insufficient Data")
+
+        ma20_val = getattr(tech_report, "ma20", None)
+        ma20_str = f"Rs. {ma20_val:.1f}" if ma20_val is not None else "Insufficient Data"
+
+        ma50_val = getattr(tech_report, "ma50", None)
+        ma50_str = f"Rs. {ma50_val:.1f}" if ma50_val is not None else "Insufficient Data"
+
+        vol_val = getattr(tech_report, "volume_vs_avg_pct", None)
+        vol_str = f"{vol_val:+.1f}%" if vol_val is not None else "Insufficient Data"
+
         lines.extend([
             "",
             "<b>Technical Indicators:</b>",
-            f"• RSI (14): {tech_report.rsi:.1f}",
-            f"• MACD: {tech_report.macd_status}",
-            f"• 20 MA: Rs. {tech_report.ma20:.1f}",
-            f"• 50 MA: Rs. {tech_report.ma50:.1f}",
-            f"• Volume vs Avg: {tech_report.volume_vs_avg_pct:+.1f}%",
+            f"• RSI (14): {rsi_str}",
+            f"• MACD: {macd_str}",
+            f"• 20 MA: {ma20_str}",
+            f"• 50 MA: {ma50_str}",
+            f"• Volume vs Avg: {vol_str}",
         ])
+
 
     return "\n".join(lines)
 
@@ -183,25 +458,74 @@ def format_order_review(
     price: float,
     target: Optional[float] = None,
     stop_loss: Optional[float] = None,
+    account_id: str = "N/A",
+    mode: str = "PAPER",
 ) -> str:
     est_val = quantity * price
-    lines = [
-        f"⚠️ <b>REVIEW {action.upper()} ORDER</b>",
+    is_live = str(mode).upper() == "LIVE"
+
+    lines = []
+    if is_live:
+        lines.extend([
+            "⚠️ <b>LIVE TRADING</b>",
+            "<i>This will submit a REAL order to TMS.</i>",
+            "",
+        ])
+
+    lines.extend([
+        "⚠️ <b>REVIEW ORDER</b>",
         "────────────────────",
-        f"<b>Symbol:</b> {symbol}",
-        f"<b>Side:</b> {side}",
+        f"<b>Side:</b> {side.upper()}",
+        f"<b>Symbol:</b> {symbol.upper()}",
         f"<b>Quantity:</b> {quantity}",
-        f"<b>Price:</b> Rs. {price:.1f}",
+        f"<b>Price:</b> Rs. {price:.2f}",
         f"<b>Estimated Value:</b> Rs. {est_val:,.2f}",
-    ]
+        "",
+        f"<b>TMS Account:</b> {account_id}",
+        f"<b>Mode:</b> {mode.upper()}",
+    ])
 
     if target:
-        lines.append(f"<b>Target:</b> Rs. {target:.1f}")
+        lines.append(f"<b>Target:</b> Rs. {target:.2f}")
     if stop_loss:
-        lines.append(f"<b>Stop Loss:</b> Rs. {stop_loss:.1f}")
+        lines.append(f"<b>Stop Loss:</b> Rs. {stop_loss:.2f}")
 
-    lines.append("\n<i>Tap confirm below to dispatch order to Risk Engine.</i>")
     return "\n".join(lines)
+
+
+def format_paper_execution_result(
+    side: str,
+    symbol: str,
+    quantity: int,
+    price: float,
+    value: Optional[float] = None,
+    order_id: Optional[str] = None,
+) -> str:
+    val = value if value is not None else (quantity * price)
+    lines = [
+        f"✅ <b>PAPER {side.upper()} EXECUTED</b>",
+        "",
+        f"<b>Symbol:</b> {symbol.upper()}",
+        f"<b>Quantity:</b> {quantity}",
+        f"<b>Price:</b> Rs. {price:.2f}",
+        f"<b>Value:</b> Rs. {val:,.2f}",
+    ]
+    if order_id:
+        lines.append(f"<b>Order ID:</b> <code>{order_id}</code>")
+    lines.extend([
+        "<b>Mode:</b> PAPER 🟡",
+        "<b>Broker:</b> PaperBroker",
+    ])
+    return "\n".join(lines)
+
+
+def format_order_rejected(reason: str) -> str:
+    return "\n".join([
+        "❌ <b>ORDER REJECTED</b>",
+        "",
+        "<b>Reason:</b>",
+        f"RiskEngine: {reason}",
+    ])
 
 
 def format_alert(alert_type: str, details: str) -> str:
@@ -232,32 +556,89 @@ def format_alert(alert_type: str, details: str) -> str:
 
 
 
+def format_help_menu() -> str:
+    """Return command guide and help text."""
+    return "\n".join([
+        "📖 <b>NEPSE FAST TRADER COMMAND GUIDE</b>",
+        "────────────────────",
+        "• <code>/start</code> — Open Control Hub & Menu",
+        "• <code>/buy &lt;SYM&gt; &lt;QTY&gt; [PRICE]</code> — Start Buy Order (Paper)",
+        "• <code>/sell &lt;SYM&gt; &lt;QTY&gt; &lt;PRICE&gt;</code> — Start Sell Order (Paper)",
+        "• <code>/status</code> — Bot & Trading System Status",
+        "• <code>/market</code> — Live Market Report & Hot Stocks",
+        "• <code>/hot</code> — Top 10 Hot Buy & Sell Stocks",
+        "• <code>/scrip &lt;SYM&gt;</code> — Scrip Overview & Technical Indicators",
+        "• <code>/signals &lt;SYM&gt;</code> — Technical Signal Summary",
+        "• <code>/account</code> — TMS Collateral & Account Details",
+        "• <code>/holdings</code> — Depository Stock Holdings",
+        "• <code>/positions</code> — Open Trading Positions",
+        "• <code>/orders</code> — Recent Orders & Status",
+        "• <code>/pnl</code> — Today's Profit & Loss Summary",
+        "• <code>/kill</code> — Activate Global Emergency Kill Switch",
+        "• <code>/resume</code> — Resume Automated Execution",
+        "• <code>/help</code> — Show this command reference",
+    ])
+
+
 def format_system_status(
-    system_status: str,
-    market_data_status: str,
-    tms_status: str,
-    execution_status: str,
-    armed_strategies_count: int,
-    kill_switch_state: str,
-    circuit_breaker_tripped: bool,
-    recent_orders: List[Dict[str, Any]],
+    system_status: str = "ONLINE 🟢",
+    market_data_status: str = "OK 🟢",
+    tms_status: str = "NOT CONNECTED 🔴",
+    execution_status: str = "ARMED 🟢",
+    armed_strategies_count: int = 0,
+    kill_switch_state: str = "ENABLED",
+    circuit_breaker_tripped: bool = False,
+    recent_orders: Optional[List[Dict[str, Any]]] = None,
+    mode: str = "PAPER",
+    market_status: Optional[str] = None,
+    market_provider: str = "Rumess",
+    broker_status: Optional[str] = None,
+    historical_data_status: Optional[str] = None,
+    symbols_loaded: Optional[int] = None,
+    last_market_update: Optional[str] = None,
 ) -> str:
     cb_status = "TRIPPED 🔴" if circuit_breaker_tripped else "NORMAL 🟢"
     ks_status = "ENABLED 🟢" if kill_switch_state == "ENABLED" else "DISABLED (KILL SWITCH ACTIVE) 🔴"
+    
+    m_status = market_status or market_data_status
+    b_status = broker_status or "PaperBroker 🟢"
+    mp_display = f"{market_provider} 🟢" if not market_provider.endswith("🟢") else market_provider
+
+    mode_clean = str(mode).upper()
+    mode_display = f"{mode_clean} 🟡" if "PAPER" in mode_clean else f"{mode_clean} 🔴"
+
+    if "PAPER" in mode_clean:
+        tms_display = tms_status if tms_status != "NOT CONNECTED" else "NOT REQUIRED IN PAPER MODE"
+    else:
+        tms_display = tms_status
 
     lines = [
-        "<b>SYSTEM STATUS REPORT</b> 📊",
+        "⚡ <b>NEPSE FAST TRADER STATUS</b>",
         "────────────────────",
+        f"<b>Mode:</b> {mode_display}",
+        f"<b>Market:</b> {m_status}",
+        f"<b>Market Provider:</b> {mp_display}",
+        f"<b>Broker:</b> {b_status}",
+        f"<b>TMS:</b> {tms_display}",
+    ]
+
+    if historical_data_status:
+        lines.append(f"<b>Historical Data:</b> {historical_data_status}")
+    if symbols_loaded is not None:
+        lines.append(f"<b>Symbols Loaded:</b> {symbols_loaded}")
+    if last_market_update:
+        lines.append(f"<b>Last Market Update:</b> {last_market_update}")
+
+    lines.extend([
         f"<b>System:</b> {system_status}",
-        f"<b>Market Data:</b> {market_data_status}",
-        f"<b>TMS Connection:</b> {tms_status}",
-        f"<b>Execution Engine:</b> {execution_status}",
+        "<b>RiskEngine:</b> READY 🟢",
+        f"<b>Execution:</b> {execution_status}",
         f"<b>Armed Strategies:</b> {armed_strategies_count}",
         f"<b>Kill Switch:</b> {ks_status}",
         f"<b>Circuit Breaker:</b> {cb_status}",
         "",
         "<b>Recent Orders:</b>",
-    ]
+    ])
 
     if not recent_orders:
         lines.append("<i>No recent orders recorded.</i>")
@@ -294,12 +675,12 @@ def format_positions(positions: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def format_orders(orders: List[Dict[str, Any]]) -> str:
+def format_orders(orders: List[Dict[str, Any]], mode: str = "PAPER") -> str:
     if not orders:
-        return "<b>RECENT ORDERS</b> 📑\n\n<i>No orders recorded.</i>"
+        return "📋 <b>RECENT ORDERS</b>\n\n<i>No orders recorded.</i>"
 
     lines = [
-        "<b>RECENT ORDERS</b> 📑",
+        "📋 <b>RECENT ORDERS</b>",
         "────────────────────",
     ]
 
@@ -310,7 +691,48 @@ def format_orders(orders: List[Dict[str, Any]]) -> str:
         qty = o.get("quantity", 0)
         price = o.get("price") or o.get("requested_price") or o.get("submitted_price", 0.0)
         state = o.get("status") or o.get("state", "UNKNOWN")
-        lines.append(f"• <code>{str(order_id)[:10]}</code> | <b>{symbol}</b> {side} {qty} @ Rs {price:.1f} | <i>{state}</i>")
+        ts = o.get("created_at") or o.get("timestamp") or "N/A"
+        time_str = ts.split("T")[-1][:8] if "T" in str(ts) else str(ts)[:16]
+        ord_mode = o.get("mode") or mode
+        lines.append(f"• <code>{str(order_id)[:10]}</code> | <b>{symbol}</b> {side} {qty} @ Rs {price:.1f} | <i>{state}</i> | {time_str} | <b>{ord_mode}</b>")
+
+    return "\n".join(lines)
+
+
+def format_portfolio_view(
+    cash: float = 0.0,
+    portfolio_val: float = 0.0,
+    todays_pnl: float = 0.0,
+    holdings: Optional[List[Dict[str, Any]]] = None,
+    is_stale: bool = False,
+) -> str:
+    pnl_sign = "+" if todays_pnl >= 0 else ""
+    pnl_emoji = "📈" if todays_pnl >= 0 else "📉"
+
+    lines = [
+        "💼 <b>PORTFOLIO</b>",
+        "────────────────────",
+        f"<b>Available Cash:</b> Rs. {cash:,.2f}",
+        f"<b>Portfolio Value:</b> Rs. {portfolio_val:,.2f}",
+        f"{pnl_emoji} <b>Today's Unrealized P/L:</b> {pnl_sign}Rs. {todays_pnl:,.2f}{' (stale)' if is_stale else ''}",
+        "",
+        "<b>Holdings:</b>",
+    ]
+
+    if not holdings:
+        lines.append("<i>No open depository holdings.</i>")
+    else:
+        for h in holdings:
+            sym = h.get("symbol", "N/A")
+            qty = h.get("total_quantity", 0)
+            free = h.get("free_quantity", 0)
+            avg = h.get("avg_cost", 0.0) or 0.0
+            ltp = h.get("ltp") or avg or 100.0
+            pnl = (ltp - avg) * qty if avg > 0 else 0.0
+            h_sign = "+" if pnl >= 0 else ""
+            lines.append(
+                f"• <b>{sym}</b>: {qty} shares (Free: {free}) @ Rs. {avg:.1f} | LTP: Rs. {ltp:.1f} | P/L: {h_sign}Rs. {pnl:,.1f}"
+            )
 
     return "\n".join(lines)
 

@@ -176,11 +176,52 @@ class UserSession:
     user_id: str
     chat_id: str
     username: Optional[str] = None
+    tms_id: Optional[str] = None
+    tms_username: Optional[str] = None
     tms_user_id: Optional[str] = None
     encrypted_pass: Optional[str] = None
     is_authenticated: bool = False
     watchlist: Set[str] = field(default_factory=set)
     last_active_sec: float = field(default_factory=time.time)
+
+    # Interactive Order Conversation State
+    order_flow_state: str = "IDLE"
+    order_draft: Dict[str, Any] = field(default_factory=dict)
+    order_flow_updated_at: float = field(default_factory=time.time)
+
+    def has_credentials(self) -> bool:
+        """Check if user has configured TMS ID, username and encrypted password."""
+        uname = self.tms_username or self.tms_user_id
+        return bool(uname and self.encrypted_pass)
+
+    def set_tms_credentials(self, tms_id: str, username: str, password: str) -> None:
+        """Securely store TMS credentials with encrypted password in memory."""
+        self.tms_id = str(tms_id).strip()
+        self.tms_username = str(username).strip()
+        self.tms_user_id = self.tms_username
+        self.encrypted_pass = encrypt_credential(password.strip())
+        self.is_authenticated = False
+
+    def clear_tms_credentials(self) -> None:
+        """Wipe configured credentials and active authentication state."""
+        self.tms_id = None
+        self.tms_username = None
+        self.tms_user_id = None
+        self.encrypted_pass = None
+        self.is_authenticated = False
+        self.reset_order_flow()
+
+    def get_password(self) -> str:
+        """Decrypt password for broker authentication only."""
+        if not self.encrypted_pass:
+            return ""
+        return decrypt_credential(self.encrypted_pass)
+
+    def reset_order_flow(self) -> None:
+        """Reset conversational order state back to IDLE."""
+        self.order_flow_state = "IDLE"
+        self.order_draft.clear()
+        self.order_flow_updated_at = time.time()
 
 
 class UserSessionManager:
@@ -203,13 +244,17 @@ class UserSessionManager:
     def disconnect(self, user_id: str) -> None:
         if user_id in self._sessions:
             sess = self._sessions[user_id]
-            sess.is_authenticated = False
-            sess.encrypted_pass = None
-            sess.tms_user_id = None
-            logger.info("User %s disconnected from TMS session.", user_id)
+            sess.clear_tms_credentials()
+            logger.info("User %s disconnected from TMS session and cleared credentials.", user_id)
 
     def mask_account_id(self, account_id: str) -> str:
         """Mask account/username identifier for safe Telegram output."""
-        if not account_id or len(account_id) <= 3:
+        if not account_id or account_id == "N/A":
+            return "N/A"
+        acc_str = str(account_id)
+        if len(acc_str) <= 3:
             return "***"
-        return account_id[:2] + "*" * (len(account_id) - 3) + account_id[-1]
+        if len(acc_str) <= 5:
+            return acc_str[0] + "***" + acc_str[-1]
+        return acc_str[:2] + "*" * (len(acc_str) - 4) + acc_str[-2:]
+

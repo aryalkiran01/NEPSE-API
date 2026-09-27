@@ -12,10 +12,11 @@ from nepse_tms.telegram.bot import TelegramControlBot
 from nepse_tms.telegram.commands import parse_telegram_message
 
 def test_rsi_calculation_deterministic():
-    # Constant prices -> RSI 50.0 or neutral
+    # Constant prices -> Insufficient Data / None
     prices_flat = [100.0] * 20
     rsi_flat = TechnicalSignalService.calculate_rsi(prices_flat)
-    assert rsi_flat == 50.0 or rsi_flat == 100.0
+    assert rsi_flat is None
+
 
     # Strictly rising prices -> RSI 100.0
     prices_up = [100.0 + i for i in range(20)]
@@ -26,7 +27,7 @@ def test_rsi_calculation_deterministic():
     assert TechnicalSignalService.calculate_rsi(prices_down) == 0.0
 
     # Insufficient data (< 15 prices)
-    assert TechnicalSignalService.calculate_rsi([100.0, 101.0, 102.0]) == 50.0
+    assert TechnicalSignalService.calculate_rsi([100.0, 101.0, 102.0]) is None
 
 
 def test_macd_calculation_full():
@@ -39,7 +40,8 @@ def test_macd_calculation_full():
 
     # Insufficient prices (< 26)
     m_line, s_line, hist, status_short = TechnicalSignalService.calculate_macd_full([100.0] * 10)
-    assert status_short == "Neutral"
+    assert status_short == "Insufficient Data"
+
 
 
 def test_moving_averages_and_trend():

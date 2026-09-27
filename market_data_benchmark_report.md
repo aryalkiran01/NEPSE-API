@@ -4,7 +4,7 @@
 
 - **Selected Source**: `Candidate 1 — @rumess/nepse-api`
 - **Status**: `VERIFIED-BUT-MARKET-CLOSED`
-- **Reason**: Selected 'Candidate 1 — @rumess/nepse-api' with 100.0% success rate, P50 latency of 253.99ms, and 356 symbol coverage.
+- **Reason**: Selected 'Candidate 1 — @rumess/nepse-api' with 100.0% success rate, P50 latency of 240.88ms, and 356 symbol coverage.
 - **Live Verified**: `VERIFIED-BUT-MARKET-CLOSED` (Benchmark executed outside NEPSE trading hours)
 
 ---
@@ -13,7 +13,7 @@
 
 | Candidate | Status | P50 Latency | P95 Latency | P99 Latency | Success Rate | Freshness | Symbols | Valid LTP |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Candidate 1 — @rumess/nepse-api | `VERIFIED-BUT-MARKET-CLOSED` | 253.99 ms | 299.71 ms | 299.71 ms | 100.0% | TIMESTAMP_PROVIDED | 356 | YES |
+| Candidate 1 — @rumess/nepse-api | `VERIFIED-BUT-MARKET-CLOSED` | 240.88 ms | 258.72 ms | 258.72 ms | 100.0% | TIMESTAMP_PROVIDED | 356 | YES |
 | Candidate 2 — nepse-api-unofficial | `FAILED` | 0.00 ms | 0.00 ms | 0.00 ms | 0.0% | UNKNOWN | 0 | NO |
 | Candidate 3 — TMS Broker LTP / WebSocket | `AVAILABLE-BUT-UNUSED` | 0.00 ms | 0.00 ms | 0.00 ms | 0.0% | UNKNOWN | 0 | NO |
 
@@ -41,7 +41,7 @@
 1. **Candidate 1 (`@rumess/nepse-api`)**:
    - **Auth**: Dynamic WASM Token (`Salter`) generated via embedded `css.wasm` module.
    - **Status**: `VERIFIED-BUT-MARKET-CLOSED`
-   - **Performance**: 100% success rate, P50 latency: 253.99ms.
+   - **Performance**: 100% success rate, P50 latency: 240.88ms.
    - **Coverage**: 356 securities returned with complete LTP, OHLC, volume, turnover, and timestamp fields.
 
 2. **Candidate 2 (`nepse-api-unofficial`)**:

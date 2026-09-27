@@ -73,15 +73,23 @@ async def test_rumess_market_data_provider_normalization():
     assert gcil.pct_change == 7.07
     assert gcil.source == "RUMESS_NEPSE"
 
-    summary = await provider.get_market_summary()
-    assert summary["turnover"] == 73978755.8
-    assert summary["volume"] == 185579
-    assert summary["advancers"] == 1
-    assert summary["decliners"] == 1
-    assert summary["is_stale"] is False
-    assert summary["market_status"] == "OPEN 🟢"
+    with patch("nepse_tms.market.base.get_nepse_market_status") as mock_status:
+        mock_status.return_value = {
+            "status": "OPEN",
+            "status_formatted": "OPEN 🟢",
+            "is_open": True,
+            "is_trading_hours": True,
+        }
+        summary = await provider.get_market_summary()
+        assert summary["turnover"] == 73978755.8
+        assert summary["volume"] == 185579
+        assert summary["advancers"] == 1
+        assert summary["decliners"] == 1
+        assert summary["is_stale"] is False
+        assert summary["market_status"] == "OPEN 🟢"
 
     await provider.stop()
+
 
 
 def test_selection_algorithm_ranks_highest_success_and_speed():

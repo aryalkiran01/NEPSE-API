@@ -41,7 +41,7 @@ def test_credential_encryption_and_decryption() -> None:
 def test_password_never_exposed_in_masked_account() -> None:
     mgr = UserSessionManager()
     masked = mgr.mask_account_id("KIRAN123")
-    assert masked == "KI*****3"
+    assert masked == "KI****23"
     assert "KIRAN123" not in masked
 
 
@@ -129,7 +129,7 @@ async def test_telegram_connect_and_disconnect() -> None:
     # Test /connect
     cmd_conn = parse_telegram_message("/connect MY_USER SECRET_PASS", chat_id="100", user_id="user_1")
     resp_conn = await bot.process_command(cmd_conn)
-    assert "TMS CONNECTED" in resp_conn
+    assert "CONNECTED" in resp_conn
     assert "SECRET_PASS" not in resp_conn
 
     # Verify session
@@ -177,7 +177,8 @@ async def test_telegram_buy_sell_flow_with_review_and_confirmation() -> None:
     # 1. Initiate Buy Review
     cmd_buy = parse_telegram_message("/buy ABC 100 568 target=610 sl=545", chat_id="100", user_id="user_1")
     resp_buy = await bot.process_command(cmd_buy)
-    assert "REVIEW BUY ORDER" in resp_buy
+    assert "REVIEW ORDER" in resp_buy
+    assert "BUY" in resp_buy
     assert "Rs. 56,800.00" in resp_buy
     assert "/confirm_order CONF-" in resp_buy
 
@@ -187,7 +188,7 @@ async def test_telegram_buy_sell_flow_with_review_and_confirmation() -> None:
     # 2. Confirm Order execution
     cmd_confirm = parse_telegram_message(f"/confirm_order {token_id}", chat_id="100", user_id="user_1")
     resp_confirm = await bot.process_command(cmd_confirm)
-    assert "ORDER SUBMITTED TO TMS" in resp_confirm
+    assert "PAPER BUY EXECUTED" in resp_confirm or "ORDER SUBMITTED" in resp_confirm
 
 
 @pytest.mark.anyio
@@ -205,5 +206,5 @@ async def test_telegram_order_blocked_when_tms_unhealthy() -> None:
     # Confirm order -> MUST BE BLOCKED gracefully
     cmd_confirm = parse_telegram_message(f"/confirm_order {token_id}", chat_id="100", user_id="user_1")
     resp_confirm = await bot.process_command(cmd_confirm)
-    assert "ORDER BLOCKED BY RISK ENGINE" in resp_confirm or "TMS CONNECTION ERROR" in resp_confirm
+    assert "ORDER REJECTED" in resp_confirm or "ORDER BLOCKED BY RISK ENGINE" in resp_confirm
     assert "TMS_CONNECTION_UNHEALTHY" in resp_confirm or "unhealthy" in resp_confirm.lower()

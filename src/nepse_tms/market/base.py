@@ -10,8 +10,10 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List, Set, Union
 
 from nepse_tms.market.events import PriceEvent
 from nepse_tms.market.price_cache import PriceCache
+from nepse_tms.market.session import get_nepse_market_status
 
 PriceHandler = Callable[[PriceEvent], Union[None, Awaitable[None]]]
+
 
 
 class MarketDataProvider(ABC):
@@ -91,6 +93,7 @@ class MarketDataProvider(ABC):
         unchanged = len(prices) - advancers - decliners
 
         is_stale = all(e.is_stale(self.cache.default_max_age_ms) for e in prices.values()) if prices else True
+        session_info = get_nepse_market_status()
 
         return {
             "index_name": "NEPSE Index",
@@ -102,9 +105,11 @@ class MarketDataProvider(ABC):
             "advancers": advancers,
             "decliners": decliners,
             "unchanged": unchanged,
-            "market_status": "CLOSED" if is_stale else "OPEN 🟢",
+            "market_status": session_info["status_formatted"],
+            "session_status": session_info["status"],
             "is_stale": is_stale,
         }
+
 
     @abstractmethod
     async def health(self) -> dict[str, Any]:

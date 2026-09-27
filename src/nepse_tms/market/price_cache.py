@@ -10,6 +10,7 @@ from collections import deque
 from typing import Any, Dict, List, Optional
 
 from nepse_tms.market.events import PriceEvent
+from nepse_tms.market.session import get_nepse_market_status
 
 logger = logging.getLogger("nepse_tms.market.price_cache")
 
@@ -24,6 +25,7 @@ class PriceCache:
         self.history_len = history_len
         self._cache: Dict[str, PriceEvent] = {}
         self._history: Dict[str, deque[PriceEvent]] = {}
+        self._duplicate_counts: Dict[str, int] = {}
 
     def update(self, event: PriceEvent) -> None:
         """Store or update the latest price event for a symbol."""
@@ -43,11 +45,95 @@ class PriceCache:
 
         if symbol not in self._history:
             self._history[symbol] = deque(maxlen=self.history_len)
-        self._history[symbol].append(event)
+            self._history[symbol].append(event)
+            self._duplicate_counts[symbol] = 0
+        else:
+            last = self._history[symbol][-1]
+            is_new_obs = (
+                event.price != last.price
+                or event.volume != last.volume
+                or event.turnover != last.turnover
+            )
+            if not is_new_obs:
+                evt_obs = event.observation_timestamp
+                last_obs = last.observation_timestamp
+                # Genuine exchange observation timestamp changing is considered a new observation ONLY if
+                # it is present on both, distinct from local polling time (timestamp_ns), and changed.
+                if (
+                    evt_obs is not None
+                    and last_obs is not None
+                    and evt_obs != event.timestamp_ns
+                    and evt_obs != last_obs
+                ):
+                    is_new_obs = True
+
+            if is_new_obs:
+                self._history[symbol].append(event)
+            else:
+                self._duplicate_counts[symbol] = self._duplicate_counts.get(symbol, 0) + 1
+
+    def merge_historical_events(self, symbol: str, historical_events: List[PriceEvent]) -> None:
+        """
+        Merge historical PriceEvents into _history[symbol] ensuring strict chronological order (oldest -> newest),
+        deduplicating identical session dates/snapshots and preserving genuine newer live observations.
+        """
+        symbol = symbol.strip().upper()
+        if not historical_events:
+            return
+
+        existing_events = list(self._history.get(symbol, []))
+        all_events = list(historical_events) + existing_events
+
+        # Helper to extract a sortable chronological key (date string or epoch ns)
+        def _chronological_key(evt: PriceEvent) -> tuple[str, int]:
+            obs_str = str(evt.observation_timestamp or "")
+            return (obs_str, evt.timestamp_ns)
+
+        sorted_events = sorted(all_events, key=_chronological_key)
+
+        # Deduplicate sorted events
+        deduped_events: List[PriceEvent] = []
+        dup_count = 0
+        for evt in sorted_events:
+            if not deduped_events:
+                deduped_events.append(evt)
+                continue
+            last = deduped_events[-1]
+            is_new = (
+                evt.price != last.price
+                or evt.volume != last.volume
+                or evt.turnover != last.turnover
+            )
+            if not is_new:
+                last_obs = last.observation_timestamp
+                evt_obs = evt.observation_timestamp
+                if (
+                    evt_obs is not None
+                    and last_obs is not None
+                    and evt_obs != evt.timestamp_ns
+                    and evt_obs != last_obs
+                ):
+                    is_new = True
+
+            if is_new:
+                deduped_events.append(evt)
+            else:
+                dup_count += 1
+
+        self._history[symbol] = deque(deduped_events[-self.history_len:], maxlen=self.history_len)
+        self._duplicate_counts[symbol] = dup_count
+
+        # Ensure latest event is set in _cache
+        if deduped_events:
+            self._cache[symbol] = deduped_events[-1]
+
+
 
     def get(self, symbol: str) -> Optional[PriceEvent]:
         """Fetch the latest cached price event regardless of age."""
         return self._cache.get(symbol.strip().upper())
+
+    get_latest = get
 
     def get_valid(
         self, symbol: str, max_age_ms: Optional[float] = None
@@ -81,6 +167,11 @@ class PriceCache:
     def all_prices(self) -> Dict[str, PriceEvent]:
         """Return a copy of all current cached prices."""
         return dict(self._cache)
+
+    def get_all_symbols(self) -> List[str]:
+        """Return a unique list of all symbols present in cache or history."""
+        symbols = set(self._cache.keys()) | set(self._history.keys())
+        return sorted(symbols)
 
     def get_history(self, symbol: str, count: int = 50) -> List[PriceEvent]:
         """Fetch historical price events for technical analysis."""
@@ -161,6 +252,7 @@ class PriceCache:
 
         stale = event.is_stale(max_age)
         to = event.turnover or (event.price * (event.volume or 1.0))
+        session_info = get_nepse_market_status()
 
         return {
             "symbol": event.symbol,
@@ -173,14 +265,53 @@ class PriceCache:
             "high_price": event.high_price,
             "low_price": event.low_price,
             "close_price": event.close_price,
-            "market_status": "CLOSED" if stale else "OPEN",
+            "market_status": session_info["status_formatted"],
+            "session_status": session_info["status"],
             "last_update_timestamp_ns": event.timestamp_ns,
             "age_ms": round(event.age_ms, 2),
             "is_stale": stale,
             "status": "STALE" if stale else "OK",
         }
 
+    def get_observation_diagnostics(self, symbol: str) -> Dict[str, Any]:
+        """
+        Return observation diagnostics for a symbol:
+        - symbol
+        - history_count
+        - unique_observation_count
+        - duplicate_count
+        - first_timestamp
+        - last_timestamp
+        """
+        symbol = symbol.strip().upper()
+        history = self._history.get(symbol)
+        duplicates = self._duplicate_counts.get(symbol, 0)
+
+        if not history:
+            return {
+                "symbol": symbol,
+                "history_count": 0,
+                "unique_observation_count": 0,
+                "duplicate_count": duplicates,
+                "first_timestamp": None,
+                "last_timestamp": None,
+            }
+
+        first_ts = history[0].observation_timestamp or history[0].timestamp_ns
+        last_ts = history[-1].observation_timestamp or history[-1].timestamp_ns
+
+        return {
+            "symbol": symbol,
+            "history_count": len(history),
+            "unique_observation_count": len(history),
+            "duplicate_count": duplicates,
+            "first_timestamp": first_ts,
+            "last_timestamp": last_ts,
+        }
+
     def clear(self) -> None:
         """Clear all cached price entries and history."""
         self._cache.clear()
         self._history.clear()
+        self._duplicate_counts.clear()
+

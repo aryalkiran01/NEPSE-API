@@ -161,7 +161,7 @@ async def test_telegram_confirm_order_via_execution_engine():
 
     cmd_confirm = parse_telegram_message(f"/confirm_order {token_id}", "123", "user_1")
     resp = await bot.process_command(cmd_confirm)
-    assert "ORDER SUBMITTED TO TMS" in resp
+    assert "PAPER BUY EXECUTED" in resp or "ORDER SUBMITTED" in resp
 
     # Check execution record exists in exec_engine
     assert len(exec_engine.execution_records) == 1

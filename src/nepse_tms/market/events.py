@@ -18,8 +18,10 @@ class PriceEvent:
     symbol: str
     price: float
     timestamp_ns: int = field(default_factory=time.perf_counter_ns)
+    observation_timestamp: Optional[int | float | str] = None
     source: str = "unknown"
     sequence: Optional[int] = None
+
     volume: Optional[float] = None
     change: Optional[float] = None
     pct_change: Optional[float] = None

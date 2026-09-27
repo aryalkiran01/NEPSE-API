@@ -101,7 +101,7 @@ async def test_bot_start_and_status() -> None:
 
     cmd_status = parse_telegram_message("/status", chat_id="100")
     resp_status = await bot.process_command(cmd_status)
-    assert "SYSTEM STATUS REPORT" in resp_status
+    assert "NEPSE FAST TRADER STATUS" in resp_status
     assert "System:" in resp_status
     assert "Armed Strategies:</b> 0" in resp_status
 

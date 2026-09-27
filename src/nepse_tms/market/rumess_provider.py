@@ -15,6 +15,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from nepse_tms.market.base import MarketDataProvider
 from nepse_tms.market.events import PriceEvent
+from nepse_tms.market.historical_provider import RumessHistoricalMarketDataProvider
 from nepse_tms.market.price_cache import PriceCache
 
 logger = logging.getLogger("nepse_tms.market.rumess_provider")
@@ -37,6 +38,7 @@ class RumessMarketDataProvider(MarketDataProvider):
         super().__init__(cache=cache)
         self.poll_interval = poll_interval
         self.node_binary = node_binary
+        self.historical_provider = RumessHistoricalMarketDataProvider(node_binary=node_binary)
         self._running = False
         self._task: Optional[asyncio.Task] = None
         self._seq = 0
@@ -182,11 +184,17 @@ class RumessMarketDataProvider(MarketDataProvider):
             # Derived point change if not provided directly
             change = float(item.get("change") or (price - close_p if close_p else 0.0))
 
+            # Extract genuine exchange/market timestamp from NEPSE data item
+            # timestamp_ns represents received_at (local application polling time)
+            # observation_timestamp represents genuine exchange update time
+            exchange_ts = item.get("lastUpdatedDateTime") or item.get("lastUpdatedTime")
+
             self._seq += 1
             event = PriceEvent(
                 symbol=sym,
                 price=price,
                 timestamp_ns=now_ns,
+                observation_timestamp=exchange_ts,
                 source="RUMESS_NEPSE",
                 sequence=self._seq,
                 volume=volume,
@@ -210,10 +218,17 @@ class RumessMarketDataProvider(MarketDataProvider):
             await self.poll_once()
             await asyncio.sleep(self.poll_interval)
 
+    async def _init_universe_history(self) -> None:
+        try:
+            await self.historical_provider.preload_universe_history(self.cache, count=100)
+        except Exception as exc:
+            logger.warning("Error preloading universe history on startup: %s", exc)
+
     async def start(self) -> None:
         if self._running:
             return
         self._running = True
+        asyncio.create_task(self._init_universe_history())
         self._task = asyncio.create_task(self._poll_loop())
 
     async def stop(self) -> None:
@@ -225,6 +240,39 @@ class RumessMarketDataProvider(MarketDataProvider):
             except asyncio.CancelledError:
                 pass
             self._task = None
+
+    async def get_price_history(self, symbol: str, count: int = 50) -> List[float]:
+        """
+        Fetch price history series for technical analysis.
+        Loads historical market data if cache contains insufficient observations.
+        """
+        symbol = symbol.strip().upper()
+        history_events = self.cache.get_history(symbol, count=count)
+        if len(history_events) < 20:
+            await self.historical_provider.load_symbol_history_into_cache(
+                self.cache, symbol, count=max(count, 100)
+            )
+            history_events = self.cache.get_history(symbol, count=count)
+
+        return [e.price for e in history_events]
+
+    async def get_scrip_details(
+        self, symbol: str, max_age_ms: float | None = None
+    ) -> Dict[str, Any]:
+        """Fetch scrip details, ensuring genuine historical data is loaded if missing."""
+        symbol = symbol.strip().upper()
+        if len(self.cache.get_history(symbol)) < 20:
+            await self.historical_provider.load_symbol_history_into_cache(self.cache, symbol, count=100)
+        return self.cache.get_scrip_details(symbol, max_age_ms=max_age_ms)
+
+    async def ensure_history_loaded(self, symbols: List[str] | None = None, count: int = 100) -> None:
+        """Ensure historical market data is loaded for specified symbols or complete market universe."""
+        if symbols is None:
+            await self.historical_provider.preload_universe_history(self.cache, count=count)
+        else:
+            missing = [s for s in symbols if len(self.cache.get_history(s)) < 20]
+            if missing:
+                await self.historical_provider.preload_symbols_history(self.cache, missing, count=count)
 
     async def health(self) -> dict[str, Any]:
         healthy = self.consecutive_failures < 3

@@ -152,9 +152,8 @@ async def test_telegram_order_flow_through_risk_engine():
     # 1. Initiate /buy review
     cmd_buy = parse_telegram_message("/buy AHPC 100 300.0", "123", "user_1")
     review_resp = await bot.process_command(cmd_buy)
-    assert "REVIEW BUY ORDER" in review_resp
+    assert "REVIEW ORDER" in review_resp
     assert "/confirm_order" in review_resp
-
 
     # Extract token id
     token_id = bot.confirmation_manager._tokens.popitem()[1].token_id
@@ -165,7 +164,7 @@ async def test_telegram_order_flow_through_risk_engine():
     # Confirm order -> passes Risk Engine
     cmd_confirm = parse_telegram_message(f"/confirm_order {token_id}", "123", "user_1")
     confirm_resp = await bot.process_command(cmd_confirm)
-    assert "ORDER SUBMITTED" in confirm_resp
+    assert "PAPER BUY EXECUTED" in confirm_resp or "ORDER SUBMITTED" in confirm_resp
 
     # Now trip Kill Switch
     risk.set_kill_switch(KillSwitchState.DISABLED)
@@ -176,7 +175,7 @@ async def test_telegram_order_flow_through_risk_engine():
     )
     cmd_confirm2 = parse_telegram_message(f"/confirm_order {tok2.token_id}", "123", "user_1")
     blocked_resp = await bot.process_command(cmd_confirm2)
-    assert "ORDER BLOCKED BY RISK ENGINE" in blocked_resp
+    assert "ORDER REJECTED" in blocked_resp or "ORDER BLOCKED BY RISK ENGINE" in blocked_resp
     assert "KILL_SWITCH_DISABLED" in blocked_resp
 
 

@@ -8,8 +8,10 @@ import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set
+from datetime import datetime
 
 from nepse_tms.market.events import PriceEvent
+from nepse_tms.market.session import is_nepse_open
 from nepse_tms.models import Side
 from nepse_tms.risk.circuit_breaker import CircuitBreaker
 from nepse_tms.risk.enums import KillSwitchState
@@ -38,12 +40,14 @@ class RiskConfig:
 
     automation_enabled: bool = True
     market_open: bool = True
+    enforce_market_hours: bool = False
     max_price_age_ms: float = 5000.0
     max_order_value: float = 1_000_000.0
     max_daily_loss: float = 50_000.0
     max_trades_per_day: int = 100
     circuit_breaker_failures: int = 5
     circuit_breaker_window_sec: float = 60.0
+
 
 
 class RiskEngine:
@@ -106,6 +110,14 @@ class RiskEngine:
         if loss_amount > 0:
             self.current_daily_loss += loss_amount
 
+    def is_market_open(self, dt: Optional[datetime] = None) -> bool:
+        """Check if market is open based on config and centralized session status."""
+        if not self.config.market_open:
+            return False
+        if self.config.enforce_market_hours:
+            return is_nepse_open(dt)
+        return True
+
     def validate_intent(
         self,
         intent: ExecutionIntent,
@@ -133,8 +145,9 @@ class RiskEngine:
             failed.append("CIRCUIT_BREAKER_TRIPPED")
 
         # 4. Market open
-        if not self.config.market_open:
+        if not self.is_market_open():
             failed.append("MARKET_CLOSED")
+
 
         # 5. Market data fresh
         if price_event.is_stale(self.config.max_price_age_ms):
@@ -237,8 +250,9 @@ class RiskEngine:
             failed.append("CIRCUIT_BREAKER_TRIPPED")
 
         # 4. Market open
-        if not self.config.market_open:
+        if not self.is_market_open():
             failed.append("MARKET_CLOSED")
+
 
         # 5. TMS connection healthy
         if not self.tms_connection_healthy:

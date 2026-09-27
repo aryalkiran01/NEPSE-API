@@ -28,20 +28,25 @@ class ParsedCommand:
 def parse_telegram_message(text: str, chat_id: str, user_id: Optional[str] = None) -> Optional[ParsedCommand]:
     """
     Parse a raw message text into a ParsedCommand object.
-    Supports bot username tags like `/status@MyBot`.
+    Supports bot username tags like `/status@MyBot` and plain text input for interactive flows.
     """
-    if not text or not text.startswith("/"):
+    if not text:
         return None
 
-    parts = text.strip().split(maxsplit=1)
-    raw_cmd = parts[0]
-    args_str = parts[1] if len(parts) > 1 else ""
+    text_clean = text.strip()
+    if not text_clean:
+        return None
 
-    # Remove @botname suffix if present
-    cmd_name = raw_cmd.split("@")[0].lower()
-
-    # Split args by whitespace
-    args = args_str.split() if args_str else []
+    if text_clean.startswith("/"):
+        parts = text_clean.split(maxsplit=1)
+        raw_cmd = parts[0]
+        args_str = parts[1] if len(parts) > 1 else ""
+        cmd_name = raw_cmd.split("@")[0].lower()
+        args = args_str.split() if args_str else []
+    else:
+        cmd_name = "__text__"
+        args_str = text_clean
+        args = text_clean.split()
 
     return ParsedCommand(
         command=cmd_name,
