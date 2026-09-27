@@ -9,6 +9,7 @@ Only the market-data provider and broker implementation change per mode.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -18,6 +19,7 @@ from nepse_tms.execution.engine import HotPathExecutionEngine
 from nepse_tms.market.base import MarketDataProvider
 from nepse_tms.market.nepse_provider import NepseMarketDataProvider
 from nepse_tms.market.replay_provider import ReplayMarketDataProvider
+from nepse_tms.market.rumess_provider import RumessMarketDataProvider
 from nepse_tms.market.tms_provider import TmsMarketDataProvider
 from nepse_tms.models import Account, Holding, Order, OrderResult, PriceBand, ReconciliationResult, Security, Side
 from nepse_tms.modes.enums import TradingMode
@@ -145,27 +147,36 @@ class TradingEnvironmentFactory:
         strat_eng = strategy_engine or StrategyEngine()
         risk_eng = risk_engine or RiskEngine()
 
+        # Helper to instantiate configured default market provider
+        def _get_default_provider() -> MarketDataProvider:
+            provider_env = (os.getenv("MARKET_DATA_PROVIDER") or "").strip().lower()
+            if provider_env in ("rumess", "rumess_api"):
+                return RumessMarketDataProvider()
+            elif provider_env == "tms_ltp" and broker is not None:
+                return TmsMarketDataProvider(broker=broker)
+            return NepseMarketDataProvider()
+
         # CONFIGURE MARKET PROVIDER & BROKER BASED ON MODE
         if parsed_mode == TradingMode.SIMULATION:
             m_provider = market_provider or ReplayMarketDataProvider(events=replay_events or [])
             b_broker = broker or PaperBroker()
 
         elif parsed_mode == TradingMode.PAPER:
-            m_provider = market_provider or NepseMarketDataProvider()
+            m_provider = market_provider or _get_default_provider()
             b_broker = broker or PaperBroker()
 
         elif parsed_mode == TradingMode.DRY_RUN:
-            m_provider = market_provider or NepseMarketDataProvider()
             base_b = broker or (
                 TmsAsyncBroker(base_url=tms_base_url) if tms_base_url else PaperBroker()
             )
             b_broker = DryRunBrokerWrapper(base_b)
+            m_provider = market_provider or _get_default_provider()
 
         elif parsed_mode == TradingMode.LIVE:
-            m_provider = market_provider or NepseMarketDataProvider()
             b_broker = broker or (
                 TmsAsyncBroker(base_url=tms_base_url) if tms_base_url else PaperBroker()
             )
+            m_provider = market_provider or _get_default_provider()
 
         else:
             raise ValueError(f"Unsupported trading mode: {mode}")
