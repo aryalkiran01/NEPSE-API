@@ -5,6 +5,7 @@ Abstract Market Data Provider interface.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from inspect import isawaitable
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Set, Union
 
 from nepse_tms.market.events import PriceEvent
@@ -38,7 +39,7 @@ class MarketDataProvider(ABC):
         self.cache.update(event)
         for handler in self._handlers:
             res = handler(event)
-            if hasattr(res, "__await__"):
+            if isawaitable(res):
                 await res
 
     @abstractmethod

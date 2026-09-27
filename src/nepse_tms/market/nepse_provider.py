@@ -128,12 +128,10 @@ class NepseMarketDataProvider(MarketDataProvider):
             )
 
             # Update cache for all symbols, emit for subscribed
-            self.cache.update(event)
             if sym in self.subscribed_symbols or not self.subscribed_symbols:
-                for handler in self._handlers:
-                    res = handler(event)
-                    if hasattr(res, "__await__"):
-                        await res
+                await self._emit(event)
+            else:
+                self.cache.update(event)
 
     async def _poll_loop(self) -> None:
         while self._running:
