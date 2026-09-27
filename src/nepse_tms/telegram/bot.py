@@ -1,0 +1,474 @@
+"""
+Telegram Control Bot Implementation.
+
+Telegram is the CONTROL PLANE only.
+Out-of-band control plane rule:
+Telegram failures must NEVER block execution.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any, Dict, List, Optional
+
+import httpx
+
+from nepse_tms.db.writer import AsyncDatabaseWriter
+from nepse_tms.ledger.engine import TradeLedger
+from nepse_tms.risk.engine import RiskEngine
+from nepse_tms.risk.enums import KillSwitchState
+from nepse_tms.strategy.engine import StrategyEngine
+from nepse_tms.strategy.enums import StrategyState
+from nepse_tms.strategy.models import StrategyConfig
+from nepse_tms.telegram.alerts import AlertNotifier
+from nepse_tms.telegram.commands import ParsedCommand, parse_add_strategy_command, parse_telegram_message
+from nepse_tms.telegram.formatter import (
+    format_history,
+    format_orders,
+    format_positions,
+    format_pnl,
+    format_system_status,
+)
+
+logger = logging.getLogger("nepse_tms.telegram.bot")
+
+
+class TelegramControlBot:
+    """
+    Out-of-band Telegram Control Plane Bot.
+
+    Handles remote monitoring, strategy management, kill switch,
+    and confirmation workflows.
+    """
+
+    def __init__(
+        self,
+        bot_token: Optional[str] = None,
+        chat_id: Optional[str] = None,
+        risk_engine: Optional[RiskEngine] = None,
+        strategy_engine: Optional[StrategyEngine] = None,
+        broker: Optional[Any] = None,
+        trade_ledger: Optional[TradeLedger] = None,
+        db_writer: Optional[AsyncDatabaseWriter] = None,
+        alert_notifier: Optional[AlertNotifier] = None,
+        require_confirmation: bool = True,
+        polling_interval_sec: float = 2.0,
+        http_client: Optional[httpx.AsyncClient] = None,
+    ) -> None:
+        self.bot_token = bot_token
+        self.chat_id = chat_id
+        self.risk_engine = risk_engine
+        self.strategy_engine = strategy_engine
+        self.broker = broker
+        self.trade_ledger = trade_ledger
+        self.db_writer = db_writer
+        self.notifier = alert_notifier or AlertNotifier(bot_token, chat_id, client=http_client)
+        self.require_confirmation = require_confirmation
+        self.polling_interval_sec = polling_interval_sec
+
+        self._external_client = http_client
+        self._internal_client: Optional[httpx.AsyncClient] = None
+        self._running = False
+        self._last_update_id = 0
+        self.pending_confirmations: Dict[str, StrategyConfig] = {}
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._external_client is not None:
+            return self._external_client
+        if self._internal_client is None or self._internal_client.is_closed:
+            self._internal_client = httpx.AsyncClient(timeout=10.0)
+        return self._internal_client
+
+    async def close(self) -> None:
+        """Close bot resources."""
+        self._running = False
+        if self._internal_client is not None and not self._internal_client.is_closed:
+            await self._internal_client.aclose()
+            self._internal_client = None
+        await self.notifier.close()
+
+    async def send_message(self, text: str, target_chat_id: Optional[str] = None) -> bool:
+        """
+        Send a text message to Telegram safely.
+        Never raises an exception to the caller.
+        """
+        cid = target_chat_id or self.chat_id
+        if not self.bot_token or not cid:
+            logger.debug("Telegram token or chat_id missing. Message skipped.")
+            return False
+
+        url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+        payload = {"chat_id": cid, "text": text, "parse_mode": "HTML"}
+
+        try:
+            client = self._get_client()
+            resp = await client.post(url, json=payload)
+            return resp.status_code == 200
+        except Exception as exc:
+            logger.warning("Failed to send Telegram message: %s", exc)
+            return False
+
+    async def process_command(self, cmd: ParsedCommand) -> str:
+        """
+        Dispatch a parsed Telegram command and return the response text.
+        Log to database asynchronously if writer is attached.
+        """
+        command_name = cmd.command
+        response_text = ""
+        success = True
+
+        try:
+            if command_name == "/start":
+                response_text = self._handle_start()
+
+            elif command_name == "/status":
+                response_text = await self._handle_status()
+
+            elif command_name == "/arm":
+                response_text = await self._handle_arm(cmd)
+
+            elif command_name == "/disarm":
+                response_text = await self._handle_disarm(cmd)
+
+            elif command_name == "/kill":
+                response_text = await self._handle_kill()
+
+            elif command_name == "/resume":
+                response_text = await self._handle_resume()
+
+            elif command_name == "/add":
+                response_text = await self._handle_add(cmd)
+
+            elif command_name == "/confirm":
+                response_text = await self._handle_confirm(cmd)
+
+            elif command_name == "/remove":
+                response_text = await self._handle_remove(cmd)
+
+            elif command_name == "/pause":
+                response_text = await self._handle_pause(cmd)
+
+            elif command_name == "/unpause":
+                response_text = await self._handle_unpause(cmd)
+
+            elif command_name == "/positions":
+                response_text = await self._handle_positions()
+
+            elif command_name == "/orders":
+                response_text = await self._handle_orders()
+
+            elif command_name == "/pnl":
+                response_text = await self._handle_pnl()
+
+            elif command_name == "/history":
+                response_text = await self._handle_history()
+
+            else:
+                response_text = f"Unknown command '{command_name}'. Type /start for available commands."
+                success = False
+
+        except Exception as exc:
+            logger.error("Error executing command %s: %s", command_name, exc, exc_info=True)
+            response_text = f"❌ Error processing command '{command_name}': {exc}"
+            success = False
+
+        # Log command execution to DB if available
+        if self.db_writer:
+            await self.db_writer.log_telegram_command(
+                chat_id=cmd.chat_id,
+                user_id=cmd.user_id,
+                command=command_name,
+                arguments=cmd.args_str,
+                response=response_text,
+                success=success,
+            )
+
+        return response_text
+
+    # -----------------------------------------------------------------
+    # Command Handlers
+    # -----------------------------------------------------------------
+
+    def _handle_start(self) -> str:
+        return (
+            "<b>NEPSE TMS Trading Bot Control Plane</b> 🤖\n"
+            "────────────────────\n"
+            "Available commands:\n"
+            "• /status - Full system & execution status\n"
+            "• /arm - Enable automation\n"
+            "• /disarm - Disable automation\n"
+            "• /kill - Activate global kill switch\n"
+            "• /resume - Deactivate kill switch\n"
+            "• /add SYMBOL SIDE QTY [entry=X] [target=Y] [sl=Z] - Add strategy\n"
+            "• /confirm STR-ID - Confirm pending strategy\n"
+            "• /remove STR-ID - Cancel/remove strategy\n"
+            "• /pause STR-ID - Pause strategy\n"
+            "• /unpause STR-ID - Unpause strategy\n"
+            "• /positions - Show holdings & positions\n"
+            "• /orders - Show recent orders\n"
+            "• /pnl - P&L summary\n"
+            "• /history - System event history"
+        )
+
+    async def _handle_status(self) -> str:
+        system_status = "RUNNING 🟢"
+        market_data_status = "OK 🟢"
+        tms_status = "CONNECTED 🟢"
+        execution_status = "ACTIVE 🟢"
+        armed_count = 0
+        kill_switch = "ENABLED"
+        cb_tripped = False
+        recent_orders: List[Dict[str, Any]] = []
+
+        if self.risk_engine:
+            kill_switch = self.risk_engine.kill_switch_state.value
+            cb_tripped = self.risk_engine.circuit_breaker.is_tripped()
+            if not self.risk_engine.config.automation_enabled:
+                execution_status = "DISARMED 🟡"
+            if not self.risk_engine.tms_connection_healthy:
+                tms_status = "UNHEALTHY 🔴"
+
+        if self.strategy_engine:
+            armed_count = len(
+                [
+                    s
+                    for s in self.strategy_engine.strategies.values()
+                    if s.status in (StrategyState.ARMED, StrategyState.WATCHING)
+                ]
+            )
+
+        if self.broker and hasattr(self.broker, "get_orders"):
+            try:
+                orders = await self.broker.get_orders()
+                recent_orders = [o if isinstance(o, dict) else o.__dict__ for o in orders]
+            except Exception as exc:
+                logger.warning("Failed to fetch orders for status report: %s", exc)
+
+        return format_system_status(
+            system_status=system_status,
+            market_data_status=market_data_status,
+            tms_status=tms_status,
+            execution_status=execution_status,
+            armed_strategies_count=armed_count,
+            kill_switch_state=kill_switch,
+            circuit_breaker_tripped=cb_tripped,
+            recent_orders=recent_orders,
+        )
+
+    async def _handle_arm(self, cmd: ParsedCommand) -> str:
+        if cmd.args:
+            # Arm a specific strategy
+            strat_id = cmd.args[0]
+            if self.strategy_engine and strat_id in self.strategy_engine.strategies:
+                cfg = self.strategy_engine.strategies[strat_id]
+                cfg.status = StrategyState.ARMED
+                await self.notifier.on_strategy_armed(
+                    strat_id, cfg.symbol, f"Strategy {strat_id} explicitly ARMED via Telegram."
+                )
+                return f"Strategy <b>{strat_id}</b> set to ARMED 🎯"
+            return f"Strategy <b>{strat_id}</b> not found."
+
+        # Enable global automation
+        if self.risk_engine:
+            self.risk_engine.config.automation_enabled = True
+        return "Automated execution system <b>ARMED</b> 🟢"
+
+    async def _handle_disarm(self, cmd: ParsedCommand) -> str:
+        if cmd.args:
+            strat_id = cmd.args[0]
+            if self.strategy_engine and strat_id in self.strategy_engine.strategies:
+                cfg = self.strategy_engine.strategies[strat_id]
+                cfg.status = StrategyState.CREATED
+                return f"Strategy <b>{strat_id}</b> DISARMED 🟡"
+            return f"Strategy <b>{strat_id}</b> not found."
+
+        if self.risk_engine:
+            self.risk_engine.config.automation_enabled = False
+        return "Automated execution system <b>DISARMED</b> 🟡"
+
+    async def _handle_kill(self) -> str:
+        if self.risk_engine:
+            self.risk_engine.set_kill_switch(KillSwitchState.DISABLED)
+        await self.notifier.on_kill_switch("DISABLED", triggered_by="Telegram Control")
+        return "🚨 <b>GLOBAL KILL SWITCH ACTIVATED!</b> New automated orders disabled."
+
+    async def _handle_resume(self) -> str:
+        if self.risk_engine:
+            self.risk_engine.set_kill_switch(KillSwitchState.ENABLED)
+        await self.notifier.on_kill_switch("ENABLED", triggered_by="Telegram Control")
+        return "🟢 <b>GLOBAL KILL SWITCH RESUMED!</b> Automated execution re-enabled."
+
+    async def _handle_add(self, cmd: ParsedCommand) -> str:
+        config = parse_add_strategy_command(cmd.args_str)
+
+        if self.require_confirmation:
+            self.pending_confirmations[config.strategy_id] = config
+            return (
+                f"Strategy <b>{config.strategy_id}</b> CREATED for <b>{config.symbol}</b> "
+                f"({config.legs[0].side.value} {config.total_quantity}).\n"
+                f"⚠️ <i>Confirmation required before live automation.</i>\n\n"
+                f"To confirm and arm, run: <code>/confirm {config.strategy_id}</code>"
+            )
+        else:
+            if self.strategy_engine:
+                self.strategy_engine.register_strategy(config)
+                config.status = StrategyState.ARMED
+            await self.notifier.on_strategy_armed(
+                config.strategy_id, config.symbol, f"Strategy added and ARMED directly."
+            )
+            return f"Strategy <b>{config.strategy_id}</b> added and ARMED directly 🎯"
+
+    async def _handle_confirm(self, cmd: ParsedCommand) -> str:
+        if not cmd.args:
+            return "Usage: /confirm <STRATEGY_ID>"
+
+        strat_id = cmd.args[0]
+        if strat_id not in self.pending_confirmations:
+            return f"No pending strategy found for ID <b>{strat_id}</b>."
+
+        config = self.pending_confirmations.pop(strat_id)
+        if self.strategy_engine:
+            self.strategy_engine.register_strategy(config)
+            config.status = StrategyState.ARMED
+
+        if self.db_writer:
+            await self.db_writer.save_strategy(
+                strategy_id=config.strategy_id,
+                symbol=config.symbol,
+                side=config.legs[0].side.value,
+                total_quantity=config.total_quantity,
+                entry_price=config.entry_price,
+                state="ARMED",
+                oco_enabled=config.oco_enabled,
+            )
+
+        await self.notifier.on_strategy_armed(
+            config.strategy_id, config.symbol, "Strategy confirmed via Telegram."
+        )
+        return f"Strategy <b>{config.strategy_id}</b> CONFIRMED & ARMED for <b>{config.symbol}</b>! 🎯"
+
+    async def _handle_remove(self, cmd: ParsedCommand) -> str:
+        if not cmd.args:
+            return "Usage: /remove <STRATEGY_ID>"
+
+        strat_id = cmd.args[0]
+        if strat_id in self.pending_confirmations:
+            del self.pending_confirmations[strat_id]
+            return f"Pending strategy <b>{strat_id}</b> removed."
+
+        if self.strategy_engine and strat_id in self.strategy_engine.strategies:
+            self.strategy_engine.cancel_strategy(strat_id, reason="Removed via Telegram")
+            return f"Strategy <b>{strat_id}</b> CANCELLED & removed."
+
+        return f"Strategy <b>{strat_id}</b> not found."
+
+    async def _handle_pause(self, cmd: ParsedCommand) -> str:
+        if not cmd.args:
+            if self.risk_engine:
+                self.risk_engine.config.automation_enabled = False
+            return "Automated trading PAUSED ⏸️"
+
+        strat_id = cmd.args[0]
+        if self.strategy_engine and strat_id in self.strategy_engine.strategies:
+            cfg = self.strategy_engine.strategies[strat_id]
+            cfg.status = StrategyState.CREATED
+            return f"Strategy <b>{strat_id}</b> PAUSED ⏸️"
+        return f"Strategy <b>{strat_id}</b> not found."
+
+    async def _handle_unpause(self, cmd: ParsedCommand) -> str:
+        if not cmd.args:
+            if self.risk_engine:
+                self.risk_engine.config.automation_enabled = True
+            return "Automated trading UNPAUSED ▶️"
+
+        strat_id = cmd.args[0]
+        if self.strategy_engine and strat_id in self.strategy_engine.strategies:
+            cfg = self.strategy_engine.strategies[strat_id]
+            cfg.status = StrategyState.ARMED
+            return f"Strategy <b>{strat_id}</b> UNPAUSED & ARMED ▶️"
+        return f"Strategy <b>{strat_id}</b> not found."
+
+    async def _handle_positions(self) -> str:
+        positions: List[Dict[str, Any]] = []
+        if self.broker and hasattr(self.broker, "get_positions"):
+            try:
+                pos_objs = await self.broker.get_positions()
+                positions = [p if isinstance(p, dict) else p.__dict__ for p in pos_objs]
+            except Exception as exc:
+                logger.warning("Failed to fetch positions: %s", exc)
+
+        return format_positions(positions)
+
+    async def _handle_orders(self) -> str:
+        orders: List[Dict[str, Any]] = []
+        if self.broker and hasattr(self.broker, "get_orders"):
+            try:
+                ord_objs = await self.broker.get_orders()
+                orders = [o if isinstance(o, dict) else o.__dict__ for o in ord_objs]
+            except Exception as exc:
+                logger.warning("Failed to fetch orders: %s", exc)
+
+        return format_orders(orders)
+
+    async def _handle_pnl(self) -> str:
+        summary: Dict[str, Any] = {}
+        if self.trade_ledger:
+            summary = self.trade_ledger.get_trade_summary()
+        elif self.db_writer:
+            summary = await self.db_writer.get_todays_pnl()
+
+        return format_pnl(summary)
+
+    async def _handle_history(self) -> str:
+        events: List[Dict[str, Any]] = []
+        if self.db_writer:
+            events = await self.db_writer.get_recent_system_events(limit=10)
+
+        return format_history(events)
+
+    # -----------------------------------------------------------------
+    # Polling Loop
+    # -----------------------------------------------------------------
+
+    async def start_polling(self) -> None:
+        """Start Telegram long-polling loop in the background."""
+        if not self.bot_token:
+            logger.info("Telegram bot_token not configured; long-polling loop disabled.")
+            return
+
+        self._running = True
+        logger.info("Telegram Control Bot polling started.")
+
+        while self._running:
+            try:
+                client = self._get_client()
+                url = f"https://api.telegram.org/bot{self.bot_token}/getUpdates"
+                params = {"offset": self._last_update_id + 1, "timeout": 5}
+                resp = await client.get(url, params=params)
+
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if data.get("ok"):
+                        for update in data.get("result", []):
+                            self._last_update_id = update["update_id"]
+                            msg = update.get("message")
+                            if msg and "text" in msg:
+                                chat_id = str(msg["chat"]["id"])
+                                user_id = str(msg.get("from", {}).get("id", ""))
+                                parsed = parse_telegram_message(msg["text"], chat_id=chat_id, user_id=user_id)
+                                if parsed:
+                                    response_text = await self.process_command(parsed)
+                                    await self.send_message(response_text, target_chat_id=chat_id)
+
+            except asyncio.CancelledError:
+                logger.info("Telegram polling cancelled.")
+                break
+            except Exception as exc:
+                logger.warning("Error in Telegram polling loop: %s", exc)
+
+            await asyncio.sleep(self.polling_interval_sec)
+
+    def stop(self) -> None:
+        """Stop polling loop."""
+        self._running = False
