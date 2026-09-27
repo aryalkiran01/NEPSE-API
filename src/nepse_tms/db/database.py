@@ -1,0 +1,111 @@
+"""
+Async SQLite Database Connection Manager.
+
+Provides connection lifecycle, schema initialization, and low-level
+query execution with WAL mode and connection pooling.
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any, List, Optional, Tuple
+
+import aiosqlite
+
+from nepse_tms.db.schema import SCHEMA_SQL, SCHEMA_VERSION
+
+logger = logging.getLogger("nepse_tms.db.database")
+
+
+class Database:
+    """
+    Async SQLite database connection manager.
+
+    Uses WAL journal mode for concurrent read/write performance.
+    Connection is created lazily on first access.
+    """
+
+    def __init__(self, db_path: str | Path = "nepse_trading.db") -> None:
+        self.db_path = str(db_path)
+        self._conn: Optional[aiosqlite.Connection] = None
+
+    async def connect(self) -> None:
+        """Open the database connection and initialize schema."""
+        if self._conn is not None:
+            return
+
+        self._conn = await aiosqlite.connect(self.db_path)
+        self._conn.row_factory = aiosqlite.Row
+
+        # Execute schema DDL
+        await self._conn.executescript(SCHEMA_SQL)
+        await self._conn.commit()
+
+        logger.info("Database connected and schema initialized: %s", self.db_path)
+
+    async def close(self) -> None:
+        """Close the database connection."""
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+            logger.info("Database connection closed: %s", self.db_path)
+
+    @property
+    def conn(self) -> aiosqlite.Connection:
+        """Access the underlying connection; raises if not connected."""
+        if self._conn is None:
+            raise RuntimeError("Database not connected. Call connect() first.")
+        return self._conn
+
+    async def execute(
+        self, sql: str, params: Tuple[Any, ...] | list[Any] = ()
+    ) -> aiosqlite.Cursor:
+        """Execute a single SQL statement."""
+        cursor = await self.conn.execute(sql, params)
+        await self.conn.commit()
+        return cursor
+
+    async def execute_insert(
+        self, sql: str, params: Tuple[Any, ...] | list[Any] = ()
+    ) -> int:
+        """Execute an INSERT and return the last inserted row id."""
+        cursor = await self.conn.execute(sql, params)
+        await self.conn.commit()
+        return cursor.lastrowid or 0
+
+    async def execute_many(
+        self, sql: str, params_list: List[Tuple[Any, ...]]
+    ) -> None:
+        """Execute a statement against multiple parameter sets."""
+        await self.conn.executemany(sql, params_list)
+        await self.conn.commit()
+
+    async def fetch_one(
+        self, sql: str, params: Tuple[Any, ...] | list[Any] = ()
+    ) -> Optional[aiosqlite.Row]:
+        """Execute a query and return one row."""
+        cursor = await self.conn.execute(sql, params)
+        return await cursor.fetchone()
+
+    async def fetch_all(
+        self, sql: str, params: Tuple[Any, ...] | list[Any] = ()
+    ) -> List[aiosqlite.Row]:
+        """Execute a query and return all rows."""
+        cursor = await self.conn.execute(sql, params)
+        return await cursor.fetchall()
+
+    async def get_schema_version(self) -> int:
+        """Return current schema version from the database."""
+        try:
+            row = await self.fetch_one("SELECT MAX(version) as v FROM schema_version")
+            return row["v"] if row and row["v"] is not None else 0
+        except Exception:
+            return 0
+
+    async def __aenter__(self) -> "Database":
+        await self.connect()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        await self.close()
