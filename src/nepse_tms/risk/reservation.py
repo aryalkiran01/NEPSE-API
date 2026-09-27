@@ -41,6 +41,6 @@ class QuantityReservationManager:
         reserved = sum(self._reservations.get(symbol, {}).values())
         return max(0, total_free - reserved)
 
-    def clear() -> None:
+    def clear(self) -> None:
         """Clear all active reservations."""
         self._reservations.clear()

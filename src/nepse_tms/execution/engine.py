@@ -26,6 +26,9 @@ from nepse_tms.strategy.models import ExecutionIntent
 logger = logging.getLogger("nepse_tms.execution.engine")
 
 
+from nepse_tms.execution.reconciliation import StateStore
+
+
 class HotPathExecutionEngine:
     """
     Minimal, high-speed execution coordinator connecting Market Data -> Strategy -> Risk -> Broker.
@@ -42,10 +45,12 @@ class HotPathExecutionEngine:
         strategy_engine: StrategyEngine,
         risk_engine: RiskEngine,
         broker: AsyncBroker,
+        store: StateStore | None = None,
     ) -> None:
         self.strategy_engine = strategy_engine
         self.risk_engine = risk_engine
         self.broker = broker
+        self.store = store
         self.execution_records: Dict[str, ExecutionRecord] = {}
 
     async def on_price_event(self, event: PriceEvent) -> List[ExecutionRecord]:
@@ -172,6 +177,8 @@ class HotPathExecutionEngine:
             self.circuit_breaker_record_failure()
 
         self.execution_records[record.execution_id] = record
+        if self.store:
+            self.store.save_execution_record(record)
         return record
 
     def circuit_breaker_record_failure(self) -> None:
