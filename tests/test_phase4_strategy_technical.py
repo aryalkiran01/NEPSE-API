@@ -3,7 +3,7 @@ import time
 from nepse_tms.analysis.signals import TechnicalSignalService, TechnicalSignalReport
 from nepse_tms.market.events import PriceEvent
 from nepse_tms.market.price_cache import PriceCache
-from nepse_tms.market.nepse_provider import NepseMarketDataProvider
+from nepse_tms.market.rumess_provider import RumessMarketDataProvider
 from nepse_tms.models import Side
 from nepse_tms.strategy.engine import StrategyEngine
 from nepse_tms.strategy.models import StrategyConfig, TriggerLeg
@@ -122,7 +122,7 @@ def test_strategy_technical_condition_integration():
 
 @pytest.mark.anyio
 async def test_telegram_signal_retrieval():
-    provider = NepseMarketDataProvider()
+    provider = RumessMarketDataProvider()
     bot = TelegramControlBot(market_provider=provider)
 
     t0 = time.time_ns()

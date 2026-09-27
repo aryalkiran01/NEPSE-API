@@ -14,7 +14,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from nepse_tms.market import (
-    NepseMarketDataProvider,
     PriceCache,
     PriceEvent,
     ReplayMarketDataProvider,
@@ -123,12 +122,8 @@ def test_selection_algorithm_fails_safely_when_no_candidate_passes():
 
 
 def test_trading_environment_factory_market_data_provider_env(monkeypatch):
-    """Verify MARKET_DATA_PROVIDER=rumess environment variable instantiates RumessMarketDataProvider."""
-    monkeypatch.setenv("MARKET_DATA_PROVIDER", "rumess")
+    """Verify RumessMarketDataProvider is the default market provider."""
+    monkeypatch.delenv("MARKET_DATA_PROVIDER", raising=False)
 
     container = TradingEnvironmentFactory.create_environment(mode=TradingMode.PAPER)
     assert isinstance(container.market_provider, RumessMarketDataProvider)
-
-    monkeypatch.setenv("MARKET_DATA_PROVIDER", "nepse_public")
-    container_public = TradingEnvironmentFactory.create_environment(mode=TradingMode.PAPER)
-    assert isinstance(container_public.market_provider, NepseMarketDataProvider)

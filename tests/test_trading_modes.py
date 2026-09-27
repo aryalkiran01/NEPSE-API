@@ -8,8 +8,8 @@ import pytest
 
 from nepse_tms.broker_paper import PaperBroker
 from nepse_tms.market.events import PriceEvent
-from nepse_tms.market.nepse_provider import NepseMarketDataProvider
 from nepse_tms.market.replay_provider import ReplayMarketDataProvider
+from nepse_tms.market.rumess_provider import RumessMarketDataProvider
 from nepse_tms.models import Holding, Side
 from nepse_tms.modes import DryRunBrokerWrapper, TradingContainer, TradingEnvironmentFactory, TradingMode
 from nepse_tms.risk import RiskEngine
@@ -42,7 +42,7 @@ def test_same_strategy_and_risk_engine_across_all_modes() -> None:
     )
     assert paper_env.strategy_engine is shared_strategy_engine
     assert paper_env.risk_engine is shared_risk_engine
-    assert isinstance(paper_env.market_provider, NepseMarketDataProvider)
+    assert isinstance(paper_env.market_provider, RumessMarketDataProvider)
     assert isinstance(paper_env.broker, PaperBroker)
 
     dry_env = TradingEnvironmentFactory.create_environment(

@@ -17,7 +17,6 @@ from nepse_tms.broker import AsyncBroker, TmsAsyncBroker
 from nepse_tms.broker_paper import PaperBroker
 from nepse_tms.execution.engine import HotPathExecutionEngine
 from nepse_tms.market.base import MarketDataProvider
-from nepse_tms.market.nepse_provider import NepseMarketDataProvider
 from nepse_tms.market.replay_provider import ReplayMarketDataProvider
 from nepse_tms.market.rumess_provider import RumessMarketDataProvider
 from nepse_tms.market.tms_provider import TmsMarketDataProvider
@@ -149,12 +148,12 @@ class TradingEnvironmentFactory:
 
         # Helper to instantiate configured default market provider
         def _get_default_provider() -> MarketDataProvider:
-            provider_env = (os.getenv("MARKET_DATA_PROVIDER") or "").strip().lower()
-            if provider_env in ("rumess", "rumess_api"):
-                return RumessMarketDataProvider()
-            elif provider_env == "tms_ltp" and broker is not None:
+            provider_env = (os.getenv("MARKET_DATA_PROVIDER") or "rumess").strip().lower()
+            if provider_env == "tms_ltp" and broker is not None:
                 return TmsMarketDataProvider(broker=broker)
-            return NepseMarketDataProvider()
+            elif provider_env in ("replay", "simulation"):
+                return ReplayMarketDataProvider(events=replay_events or [])
+            return RumessMarketDataProvider()
 
         # CONFIGURE MARKET PROVIDER & BROKER BASED ON MODE
         if parsed_mode == TradingMode.SIMULATION:

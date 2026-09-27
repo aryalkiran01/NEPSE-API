@@ -36,8 +36,8 @@ from nepse_tms.latency.analytics import LatencyAnalytics
 from nepse_tms.latency.tracker import FullLatencyMetrics
 from nepse_tms.ledger.engine import TradeLedger
 from nepse_tms.market.events import PriceEvent
-from nepse_tms.market.nepse_provider import NepseMarketDataProvider
 from nepse_tms.market.replay_provider import ReplayMarketDataProvider
+from nepse_tms.market.rumess_provider import RumessMarketDataProvider
 from nepse_tms.modes import TradingContainer, TradingEnvironmentFactory
 from nepse_tms.modes.enums import TradingMode
 from nepse_tms.models import Account, Holding, Order, OrderResult, PriceBand, Security, Side

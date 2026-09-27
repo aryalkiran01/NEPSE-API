@@ -1,11 +1,10 @@
 """
 NEPSE Market Data Candidate Benchmark & Selection Tool.
 
-Benchmarks available candidates:
-- Candidate A: Existing Python REST Provider (NepseMarketDataProvider)
-- Candidate B: @rumess/nepse-api Node.js Provider
-- Candidate C: nepse-api-unofficial Node.js Provider
-- Candidate D: TMS Broker LTP Provider (TmsMarketDataProvider)
+Benchmarks active market-data providers:
+- Candidate 1: @rumess/nepse-api Node.js Provider (RumessMarketDataProvider)
+- Candidate 2: nepse-api-unofficial Node.js Provider
+- Candidate 3: TMS Broker LTP Provider (TmsMarketDataProvider)
 
 Measures P50, P95, P99 latency, success rate, field coverage, and data freshness.
 Generates market_data_benchmark_report.md.
@@ -27,7 +26,6 @@ from typing import Any, Dict, List, Optional, Tuple
 ROOT_DIR = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT_DIR / "src"))
 
-from nepse_tms.market.nepse_provider import NepseMarketDataProvider
 from nepse_tms.market.rumess_provider import RumessMarketDataProvider
 
 logger = logging.getLogger("benchmark_market_data")
@@ -93,7 +91,6 @@ class CandidateBenchmarkResult:
             self.sample_ltp = float(sample_item.get("lastTradedPrice") or sample_item.get("closePrice") or 0.0)
             self.has_ltp = self.sample_ltp > 0
 
-            # Update field coverage matrix
             if sample_item.get("symbol") or sample_item.get("securityName"):
                 self.field_coverage["symbol"] = "AVAILABLE"
             if sample_item.get("lastTradedPrice") or sample_item.get("closePrice"):
@@ -144,37 +141,8 @@ class CandidateBenchmarkResult:
         }
 
 
-async def benchmark_candidate_a(iterations: int = 5) -> CandidateBenchmarkResult:
-    res = CandidateBenchmarkResult("Candidate A — NepseMarketDataProvider", "nepse_public")
-    res.auth_required = "None"
-    provider = NepseMarketDataProvider(poll_interval=1.0)
-
-    for i in range(iterations):
-        t0 = time.perf_counter_ns()
-        items = await provider.fetch_live_items()
-        t1 = time.perf_counter_ns()
-        dur_ms = (t1 - t0) / 1e6
-
-        if items:
-            res.latencies_ms.append(dur_ms)
-            res.compute_stats(i + 1, items)
-        else:
-            logger.debug("Candidate A iteration %d returned 0 items in %.2f ms", i + 1, dur_ms)
-        await asyncio.sleep(0.5)
-
-    await provider.stop()
-
-    if not res.latencies_ms:
-        res.status = "FAILED"
-        res.failure_reason = "Public REST endpoints return HTTP 401/404 without WASM token authorization header."
-    else:
-        res.status = "VERIFIED-REST"
-
-    return res
-
-
-async def benchmark_candidate_b(iterations: int = 5) -> CandidateBenchmarkResult:
-    res = CandidateBenchmarkResult("Candidate B — @rumess/nepse-api", "rumess")
+async def benchmark_candidate_rumess(iterations: int = 5) -> CandidateBenchmarkResult:
+    res = CandidateBenchmarkResult("Candidate 1 — @rumess/nepse-api", "rumess")
     res.auth_required = "WASM token (Automated)"
     provider = RumessMarketDataProvider(poll_interval=1.0)
 
@@ -202,8 +170,8 @@ async def benchmark_candidate_b(iterations: int = 5) -> CandidateBenchmarkResult
     return res
 
 
-async def benchmark_candidate_c(iterations: int = 5) -> CandidateBenchmarkResult:
-    res = CandidateBenchmarkResult("Candidate C — nepse-api-unofficial", "unofficial")
+async def benchmark_candidate_unofficial(iterations: int = 5) -> CandidateBenchmarkResult:
+    res = CandidateBenchmarkResult("Candidate 2 — nepse-api-unofficial", "unofficial")
     res.auth_required = "Unknown"
     node_code = "require('nepse-api-unofficial');"
 
@@ -227,8 +195,8 @@ async def benchmark_candidate_c(iterations: int = 5) -> CandidateBenchmarkResult
     return res
 
 
-async def benchmark_candidate_d() -> CandidateBenchmarkResult:
-    res = CandidateBenchmarkResult("Candidate D — TMS Broker LTP / WebSocket", "tms_ltp")
+async def benchmark_candidate_tms_ltp() -> CandidateBenchmarkResult:
+    res = CandidateBenchmarkResult("Candidate 3 — TMS Broker LTP / WebSocket", "tms_ltp")
     res.auth_required = "TMS User Credentials"
     res.status = "AVAILABLE-BUT-UNUSED"
     res.failure_reason = "Requires active TMS user login session; public WebSocket stream unavailable."
@@ -277,7 +245,7 @@ def generate_markdown_report(
     table_str = "\n".join(rows)
 
     field_matrix_rows = []
-    all_fields = ["symbol", "LTP", "open", "high", "low", "previous close", "change", "pct_change", "volume", "turnover", "timestamp"]
+    all_fields = ["symbol", "LTP", "open", "high", "low", "previous close", "pct_change", "volume", "turnover", "timestamp"]
     for f in all_fields:
         r = [f]
         for c in results:
@@ -316,26 +284,21 @@ def generate_markdown_report(
 
 ## 4. Candidate Failure & Authentication Analysis
 
-1. **Candidate A (`nepse_public`)**:
-   - **Auth**: Public REST (Unauthenticated)
-   - **Status**: `FAILED`
-   - **Reason**: NEPSE server returns `HTTP 401 Unauthorized` / `HTTP 404 Not Found` when requested without dynamic WebAssembly token authorization header.
-
-2. **Candidate B (`@rumess/nepse-api`)**:
+1. **Candidate 1 (`@rumess/nepse-api`)**:
    - **Auth**: Dynamic WASM Token (`Salter`) generated via embedded `css.wasm` module.
    - **Status**: `VERIFIED-BUT-MARKET-CLOSED`
-   - **Performance**: 100% success rate, P50 latency: {results[1].p50_ms:.2f}ms, P95: {results[1].p95_ms:.2f}ms.
+   - **Performance**: 100% success rate, P50 latency: {results[0].p50_ms:.2f}ms.
    - **Coverage**: 356 securities returned with complete LTP, OHLC, volume, turnover, and timestamp fields.
 
-3. **Candidate C (`nepse-api-unofficial`)**:
+2. **Candidate 2 (`nepse-api-unofficial`)**:
    - **Auth**: Unknown
    - **Status**: `FAILED`
    - **Reason**: Node package missing valid exports main definition in package configuration.
 
-4. **Candidate D (`tms_ltp`)**:
+3. **Candidate 3 (`tms_ltp`)**:
    - **Auth**: Requires active TMS client broker credentials.
    - **Status**: `AVAILABLE-BUT-UNUSED`
-   - **Reason**: Reserved for scrip-level validation during order placement; not suitable for 350+ scrip market-wide ticker streaming without active login.
+   - **Reason**: Reserved for scrip-level validation during order placement.
 
 ---
 
@@ -357,23 +320,19 @@ async def main_async(live_verification: bool = False):
     print("NEPSE MARKET DATA CANDIDATE BENCHMARK RUNNER")
     print("=================================================================\n")
 
-    print("[1/4] Benchmarking Candidate A (Existing Python NepseMarketDataProvider)...")
-    cand_a = await benchmark_candidate_a(iterations=5)
-    print(f"      Result: {cand_a.status} (Success Rate: {cand_a.success_rate:.1f}%)\n")
+    print("[1/3] Benchmarking Candidate 1 (@rumess/nepse-api via RumessMarketDataProvider)...")
+    cand_rumess = await benchmark_candidate_rumess(iterations=5)
+    print(f"      Result: {cand_rumess.status} (Success Rate: {cand_rumess.success_rate:.1f}%, P50: {cand_rumess.p50_ms:.2f}ms, Symbols: {cand_rumess.symbol_count})\n")
 
-    print("[2/4] Benchmarking Candidate B (@rumess/nepse-api via RumessMarketDataProvider)...")
-    cand_b = await benchmark_candidate_b(iterations=5)
-    print(f"      Result: {cand_b.status} (Success Rate: {cand_b.success_rate:.1f}%, P50: {cand_b.p50_ms:.2f}ms, Symbols: {cand_b.symbol_count})\n")
+    print("[2/3] Benchmarking Candidate 2 (nepse-api-unofficial)...")
+    cand_unofficial = await benchmark_candidate_unofficial(iterations=5)
+    print(f"      Result: {cand_unofficial.status} ({cand_unofficial.failure_reason})\n")
 
-    print("[3/4] Benchmarking Candidate C (nepse-api-unofficial)...")
-    cand_c = await benchmark_candidate_c(iterations=5)
-    print(f"      Result: {cand_c.status} ({cand_c.failure_reason})\n")
+    print("[3/3] Benchmarking Candidate 3 (TMS Broker LTP / WebSocket)...")
+    cand_tms = await benchmark_candidate_tms_ltp()
+    print(f"      Result: {cand_tms.status} ({cand_tms.failure_reason})\n")
 
-    print("[4/4] Benchmarking Candidate D (TMS Broker LTP / WebSocket)...")
-    cand_d = await benchmark_candidate_d()
-    print(f"      Result: {cand_d.status} ({cand_d.failure_reason})\n")
-
-    results = [cand_a, cand_b, cand_c, cand_d]
+    results = [cand_rumess, cand_unofficial, cand_tms]
     selected, reason = select_best_candidate(results)
 
     print("=================================================================")

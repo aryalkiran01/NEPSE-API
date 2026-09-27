@@ -13,7 +13,7 @@ import pytest
 from nepse_tms.broker_paper import PaperBroker
 from nepse_tms.db.database import Database
 from nepse_tms.execution.engine import HotPathExecutionEngine
-from nepse_tms.market import NepseMarketDataProvider, ReplayMarketDataProvider
+from nepse_tms.market import ReplayMarketDataProvider, RumessMarketDataProvider
 from nepse_tms.monitoring.enums import HealthStatus, StructuredEventType
 from nepse_tms.monitoring.health import (
     HealthMonitor,

@@ -1,7 +1,7 @@
 import pytest
 import time
 from nepse_tms.market.events import PriceEvent
-from nepse_tms.market.nepse_provider import NepseMarketDataProvider
+from nepse_tms.market.rumess_provider import RumessMarketDataProvider
 from nepse_tms.models import Side
 from nepse_tms.modes import TradingMode
 from nepse_tms.risk.engine import RiskEngine, RiskConfig
@@ -146,7 +146,7 @@ def test_user_isolation_and_quantity_reservation():
 @pytest.mark.anyio
 async def test_telegram_order_flow_through_risk_engine():
     risk = RiskEngine()
-    provider = NepseMarketDataProvider()
+    provider = RumessMarketDataProvider()
     bot = TelegramControlBot(risk_engine=risk, market_provider=provider, mode=TradingMode.PAPER)
 
     # 1. Initiate /buy review

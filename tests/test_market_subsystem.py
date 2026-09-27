@@ -14,10 +14,10 @@ import pytest
 from nepse_tms import TmsAsyncBroker
 from nepse_tms.market import (
     MarketDataProvider,
-    NepseMarketDataProvider,
     PriceCache,
     PriceEvent,
     ReplayMarketDataProvider,
+    RumessMarketDataProvider,
     TmsMarketDataProvider,
 )
 
@@ -178,29 +178,27 @@ async def test_tms_market_data_provider():
     assert health["subscribed_symbols_count"] == 1
 
 
-# ------------------------------------------------------------- 5. NepseMarketDataProvider Tests
+# ------------------------------------------------------------- 5. RumessMarketDataProvider Tests
 
 
 @pytest.mark.anyio
-async def test_nepse_public_market_data_provider():
-    def mock_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json=[
-                {"symbol": "CIT", "lastTradedPrice": 1710.0},
-                {"symbol": "NABIL", "lastTradedPrice": 510.0},
-            ],
-            headers={"content-type": "application/json"},
-        )
+async def test_rumess_market_data_provider_basic():
+    provider = RumessMarketDataProvider(poll_interval=0.1)
 
-    transport = httpx.MockTransport(mock_handler)
-    provider = NepseMarketDataProvider(transport=transport, poll_interval=0.1)
+    mock_items = [
+        {"symbol": "CIT", "lastTradedPrice": 1710.0},
+        {"symbol": "NABIL", "lastTradedPrice": 510.0},
+    ]
 
     received: List[PriceEvent] = []
     provider.add_handler(lambda e: received.append(e))
 
     await provider.subscribe(["CIT", "NABIL"])
-    await provider.poll_once()
+
+    from unittest.mock import AsyncMock, patch
+    with patch.object(provider, "fetch_live_items", new_callable=AsyncMock) as mock_fetch:
+        mock_fetch.return_value = mock_items
+        await provider.poll_once()
 
     assert len(received) == 2
     symbols = {e.symbol: e.price for e in received}

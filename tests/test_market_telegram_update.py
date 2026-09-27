@@ -2,7 +2,7 @@ import pytest
 import time
 from nepse_tms.market.events import PriceEvent
 from nepse_tms.market.price_cache import PriceCache
-from nepse_tms.market.nepse_provider import NepseMarketDataProvider
+from nepse_tms.market.rumess_provider import RumessMarketDataProvider
 from nepse_tms.market.tms_provider import TmsMarketDataProvider
 from nepse_tms.market.replay_provider import ReplayMarketDataProvider
 
@@ -93,7 +93,7 @@ def test_stale_data_detection():
 
 @pytest.mark.anyio
 async def test_provider_health_recovery():
-    provider = NepseMarketDataProvider(poll_interval=1.0)
+    provider = RumessMarketDataProvider(poll_interval=1.0)
     
     # Initial state
     health = await provider.health()

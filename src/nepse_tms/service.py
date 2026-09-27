@@ -42,7 +42,6 @@ from nepse_tms.execution.enums import ExecutionOrderState
 from nepse_tms.execution.reconciliation import ReconciliationEngine
 from nepse_tms.ledger.engine import TradeLedger
 from nepse_tms.market.base import MarketDataProvider
-from nepse_tms.market.nepse_provider import NepseMarketDataProvider
 from nepse_tms.market.replay_provider import ReplayMarketDataProvider
 from nepse_tms.modes import TradingContainer, TradingEnvironmentFactory
 from nepse_tms.modes.enums import TradingMode
