@@ -1,0 +1,213 @@
+"""
+Hot-Path Execution Engine Integration.
+
+Pipeline: PriceEvent -> Strategy -> Risk -> Broker
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from typing import Dict, List, Optional
+
+from nepse_tms.broker import AsyncBroker
+from nepse_tms.errors import (
+    OrderRejected,
+    UnknownOrderStateError,
+    ValidationError,
+)
+from nepse_tms.execution.enums import ExecutionOrderState
+from nepse_tms.execution.models import ExecutionRecord, HotPathMetrics
+from nepse_tms.market.events import PriceEvent
+from nepse_tms.risk import RiskEngine
+from nepse_tms.strategy import StrategyEngine
+from nepse_tms.strategy.models import ExecutionIntent
+
+logger = logging.getLogger("nepse_tms.execution.engine")
+
+
+class HotPathExecutionEngine:
+    """
+    Minimal, high-speed execution coordinator connecting Market Data -> Strategy -> Risk -> Broker.
+
+    CRITICAL PATH CONSTRAINTS:
+    - Zero DB writes or reads
+    - Zero Telegram / AI / UI calls
+    - Minimal in-memory hot path dispatch
+    - Unknown state on HTTP timeouts with mandatory reconciliation flag
+    """
+
+    def __init__(
+        self,
+        strategy_engine: StrategyEngine,
+        risk_engine: RiskEngine,
+        broker: AsyncBroker,
+    ) -> None:
+        self.strategy_engine = strategy_engine
+        self.risk_engine = risk_engine
+        self.broker = broker
+        self.execution_records: Dict[str, ExecutionRecord] = {}
+
+    async def on_price_event(self, event: PriceEvent) -> List[ExecutionRecord]:
+        """
+        Hot path entry point: Ingest PriceEvent and process end-to-end execution pipeline.
+        """
+        # 1. Strategy Engine trigger detection
+        intents = self.strategy_engine.on_price_event(event)
+        if not intents:
+            return []
+
+        records: List[ExecutionRecord] = []
+        for intent in intents:
+            record = await self._process_intent(intent, event)
+            if record:
+                records.append(record)
+
+        return records
+
+    async def _process_intent(
+        self, intent: ExecutionIntent, price_event: PriceEvent
+    ) -> ExecutionRecord:
+        t_trigger = intent.timestamp_ns
+        strategy = self.strategy_engine.strategies.get(intent.strategy_id)
+
+        record = ExecutionRecord(
+            execution_id=intent.execution_id,
+            strategy_id=intent.strategy_id,
+            leg_id=intent.leg_id,
+            symbol=intent.symbol,
+            state=ExecutionOrderState.SUBMITTING,
+            intent=intent,
+        )
+
+        if not strategy:
+            record.state = ExecutionOrderState.REJECTED
+            record.message = f"Strategy {intent.strategy_id} not found"
+            self.execution_records[record.execution_id] = record
+            return record
+
+        # 2. Risk Engine Validation
+        free_qty = await self.broker.get_free_quantity(intent.symbol)
+        sec = await self.broker.get_security(intent.symbol)
+
+        risk_res = self.risk_engine.validate_intent(
+            intent=intent,
+            strategy=strategy,
+            price_event=price_event,
+            free_quantity=free_qty,
+            board_lot=sec.board_lot,
+            max_allowed_qty=sec.max_quantity,
+        )
+
+        t_risk_done = time.perf_counter_ns()
+
+        if not risk_res.passed:
+            record.state = ExecutionOrderState.REJECTED
+            record.message = risk_res.reason
+            self.circuit_breaker_record_failure()
+            self.execution_records[record.execution_id] = record
+            return record
+
+        # 3. Order Placement via Broker Interface
+        t_req_start = time.perf_counter_ns()
+        try:
+            order_res = await self.broker.place_order(
+                side=intent.side,
+                symbol=intent.symbol,
+                quantity=intent.quantity,
+                price=intent.limit_price,
+            )
+            t_resp_done = time.perf_counter_ns()
+
+            metrics = HotPathMetrics(
+                trigger_timestamp_ns=t_trigger,
+                risk_completion_timestamp_ns=t_risk_done,
+                request_timestamp_ns=t_req_start,
+                response_timestamp_ns=t_resp_done,
+            )
+            record.metrics = metrics
+
+            if order_res.submitted:
+                record.state = ExecutionOrderState.SUBMITTED
+                record.exchange_order_id = order_res.exchange_order_id
+                record.message = order_res.message
+                self.risk_engine.record_trade_execution(intent.execution_id)
+                self.risk_engine.circuit_breaker.record_success()
+            else:
+                record.state = ExecutionOrderState.REJECTED
+                record.message = order_res.message or "Broker refused submission"
+                self.circuit_breaker_record_failure()
+
+        except UnknownOrderStateError as exc:
+            t_resp_done = time.perf_counter_ns()
+            metrics = HotPathMetrics(
+                trigger_timestamp_ns=t_trigger,
+                risk_completion_timestamp_ns=t_risk_done,
+                request_timestamp_ns=t_req_start,
+                response_timestamp_ns=t_resp_done,
+            )
+            record.metrics = metrics
+
+            # CRITICAL: UNKNOWN order state handling
+            record.state = ExecutionOrderState.UNKNOWN
+            record.reconciliation_required = True
+            record.message = str(exc)
+            logger.critical(
+                "Order %s state UNKNOWN after timeout/network error: %s",
+                intent.execution_id,
+                exc,
+            )
+            self.circuit_breaker_record_failure()
+
+        except (ValidationError, OrderRejected) as exc:
+            t_resp_done = time.perf_counter_ns()
+            record.state = ExecutionOrderState.REJECTED
+            record.message = str(exc)
+            self.circuit_breaker_record_failure()
+
+        except Exception as exc:
+            t_resp_done = time.perf_counter_ns()
+            record.state = ExecutionOrderState.REJECTED
+            record.message = f"Unexpected execution error: {exc}"
+            self.circuit_breaker_record_failure()
+
+        self.execution_records[record.execution_id] = record
+        return record
+
+    def circuit_breaker_record_failure(self) -> None:
+        self.risk_engine.circuit_breaker.record_failure()
+
+    async def reconcile_unknown_orders(self) -> Dict[str, ExecutionOrderState]:
+        """
+        Reconciliation handler to inspect TMS and resolve UNKNOWN orders.
+        Never resubmits an order blindly.
+        """
+        unknown_records = [
+            r for r in self.execution_records.values() if r.state == ExecutionOrderState.UNKNOWN
+        ]
+        resolved: Dict[str, ExecutionOrderState] = {}
+
+        if not unknown_records:
+            return resolved
+
+        reconcile_report = await self.broker.reconcile()
+
+        for rec in unknown_records:
+            # Check open orders
+            matching_order = next(
+                (o for o in reconcile_report.orders if o.symbol.upper() == rec.symbol.upper()), None
+            )
+            if matching_order:
+                rec.exchange_order_id = matching_order.exchange_order_id
+                rec.state = ExecutionOrderState.ACCEPTED if matching_order.is_open else ExecutionOrderState.FILLED
+                rec.reconciliation_required = False
+                resolved[rec.execution_id] = rec.state
+                logger.info("Reconciled UNKNOWN order %s -> %s", rec.execution_id, rec.state.value)
+            else:
+                # Order not present on exchange
+                rec.state = ExecutionOrderState.REJECTED
+                rec.reconciliation_required = False
+                resolved[rec.execution_id] = ExecutionOrderState.REJECTED
+                logger.info("Reconciled UNKNOWN order %s -> REJECTED (not on exchange)", rec.execution_id)
+
+        return resolved
