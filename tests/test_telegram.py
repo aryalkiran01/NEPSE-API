@@ -97,7 +97,7 @@ async def test_bot_start_and_status() -> None:
 
     cmd_start = parse_telegram_message("/start", chat_id="100")
     resp_start = await bot.process_command(cmd_start)
-    assert "Available commands" in resp_start
+    assert "NEPSE Fast Trader Control Hub" in resp_start
 
     cmd_status = parse_telegram_message("/status", chat_id="100")
     resp_status = await bot.process_command(cmd_status)
