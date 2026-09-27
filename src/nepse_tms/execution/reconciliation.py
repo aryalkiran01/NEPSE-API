@@ -51,6 +51,10 @@ class StateStore(ABC):
     def get_execution_records(self) -> Dict[str, ExecutionRecord]:
         """Retrieve all stored execution records keyed by execution_id."""
 
+    def get_execution_record(self, execution_id: str) -> Optional[ExecutionRecord]:
+        """Retrieve a specific execution record by execution_id."""
+        return self.get_execution_records().get(execution_id)
+
     @abstractmethod
     def save_strategy_config(self, config: StrategyConfig) -> None:
         """Persist or update strategy configuration and leg state."""

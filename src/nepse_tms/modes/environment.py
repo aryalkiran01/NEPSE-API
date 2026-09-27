@@ -195,3 +195,5 @@ class TradingEnvironmentFactory:
             risk_engine=risk_eng,
             execution_engine=exec_eng,
         )
+
+    create = create_environment
