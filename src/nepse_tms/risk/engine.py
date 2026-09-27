@@ -178,3 +178,118 @@ class RiskEngine:
                 return RiskCheckResult(passed=False, reason=reason, failed_checks=failed)
 
         return RiskCheckResult(passed=True, reason="OK")
+
+    def validate_order(
+        self,
+        user_id: str,
+        symbol: str,
+        side: Side,
+        quantity: int,
+        price: float,
+        price_event: Optional[PriceEvent] = None,
+        free_quantity: Optional[float] = None,
+        available_collateral: Optional[float] = None,
+        board_lot: int = 1,
+        max_allowed_qty: int = 100000,
+    ) -> RiskCheckResult:
+        """
+        Validate a manual order (e.g. from Telegram) against all risk limits.
+        Enforces user isolation, quantity bounds, price bands, collateral, kill switch, circuit breaker,
+        stale market data, and quantity reservations.
+        """
+        failed: List[str] = []
+
+        # 1. Authenticated user isolation
+        if not user_id or user_id.strip() == "":
+            failed.append("UNAUTHENTICATED_USER")
+
+        # 2. Kill switch
+        if self.kill_switch_state == KillSwitchState.DISABLED:
+            failed.append("KILL_SWITCH_DISABLED")
+
+        # 3. Circuit breaker
+        if self.circuit_breaker.is_tripped():
+            failed.append("CIRCUIT_BREAKER_TRIPPED")
+
+        # 4. Market open
+        if not self.config.market_open:
+            failed.append("MARKET_CLOSED")
+
+        # 5. TMS connection healthy
+        if not self.tms_connection_healthy:
+            failed.append("TMS_CONNECTION_UNHEALTHY")
+
+        # 6. Market data fresh
+        if price_event and price_event.is_stale(self.config.max_price_age_ms):
+            failed.append(f"MARKET_DATA_STALE ({price_event.age_ms:.2f}ms)")
+
+        # 7. Valid symbol
+        if self.valid_symbols and symbol.strip().upper() not in self.valid_symbols:
+            failed.append(f"INVALID_SYMBOL_{symbol}")
+
+        # 8. Quantity bounds
+        if quantity <= 0:
+            failed.append("QUANTITY_NON_POSITIVE")
+        if board_lot > 0 and quantity % board_lot != 0:
+            failed.append(f"QUANTITY_NOT_BOARD_LOT_MULTIPLE_{board_lot}")
+        if max_allowed_qty > 0 and quantity > max_allowed_qty:
+            failed.append(f"QUANTITY_EXCEEDS_MAX_{max_allowed_qty}")
+
+        # 9. Valid price & price band (±10% of LTP)
+        if price <= 0:
+            failed.append("PRICE_NON_POSITIVE")
+        elif price_event and price_event.price > 0:
+            lower_band = price_event.price * 0.90
+            upper_band = price_event.price * 1.10
+            if price < lower_band or price > upper_band:
+                failed.append(
+                    f"PRICE_OUTSIDE_CIRCUIT_BAND (Price Rs {price:.1f} outside [{lower_band:.1f}, {upper_band:.1f}])"
+                )
+
+        # 10. Maximum order value
+        order_value = quantity * price
+        if order_value > self.config.max_order_value:
+            failed.append(f"MAX_ORDER_VALUE_EXCEEDED ({order_value:.2f} > {self.config.max_order_value:.2f})")
+
+        # 11. Daily loss & trade limits
+        if self.current_daily_loss >= self.config.max_daily_loss:
+            failed.append(f"DAILY_LOSS_LIMIT_EXCEEDED ({self.current_daily_loss:.2f})")
+        if self.daily_trade_count >= self.config.max_trades_per_day:
+            failed.append("MAX_DAILY_TRADES_EXCEEDED")
+
+        # 12. Available collateral (for BUY)
+        if side == Side.BUY and available_collateral is not None:
+            if order_value > available_collateral:
+                failed.append(
+                    f"INSUFFICIENT_COLLATERAL (Required Rs {order_value:.2f}, Available Rs {available_collateral:.2f})"
+                )
+
+        # 13. Available free quantity & reservation (for SELL)
+        user_symbol_key = f"{user_id}:{symbol.upper()}"
+        if side == Side.SELL and free_quantity is not None:
+            available_free = self.reservation_manager.get_available_free(
+                user_symbol_key, int(free_quantity)
+            )
+            if quantity > available_free:
+                failed.append(
+                    f"INSUFFICIENT_FREE_QUANTITY (Available {available_free}, Requested {quantity})"
+                )
+
+        if failed:
+            reason = f"Risk checks failed: {'; '.join(failed)}"
+            logger.warning("Order validation rejected for user %s (%s %s %d): %s", user_id, side.value, symbol, quantity, reason)
+            return RiskCheckResult(passed=False, reason=reason, failed_checks=failed)
+
+        # Reserve quantity for SELL orders
+        if side == Side.SELL and free_quantity is not None:
+            reservation_id = f"manual-{time.perf_counter_ns()}"
+            reserved_ok = self.reservation_manager.reserve(
+                user_symbol_key, reservation_id, quantity, int(free_quantity)
+            )
+            if not reserved_ok:
+                failed.append("QUANTITY_RESERVATION_RACE_FAILED")
+                reason = f"Risk checks failed: {'; '.join(failed)}"
+                return RiskCheckResult(passed=False, reason=reason, failed_checks=failed)
+
+        return RiskCheckResult(passed=True, reason="OK")
+

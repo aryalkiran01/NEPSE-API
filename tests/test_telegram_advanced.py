@@ -205,5 +205,5 @@ async def test_telegram_order_blocked_when_tms_unhealthy() -> None:
     # Confirm order -> MUST BE BLOCKED gracefully
     cmd_confirm = parse_telegram_message(f"/confirm_order {token_id}", chat_id="100", user_id="user_1")
     resp_confirm = await bot.process_command(cmd_confirm)
-    assert "TMS CONNECTION ERROR" in resp_confirm
-    assert "unhealthy" in resp_confirm
+    assert "ORDER BLOCKED BY RISK ENGINE" in resp_confirm or "TMS CONNECTION ERROR" in resp_confirm
+    assert "TMS_CONNECTION_UNHEALTHY" in resp_confirm or "unhealthy" in resp_confirm.lower()

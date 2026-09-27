@@ -457,10 +457,44 @@ class TelegramControlBot:
         if not tok:
             return "🚫 <b>ORDER CONFIRMATION FAILED</b>\nToken is invalid, expired (60s limit), or belongs to another user."
 
-        # Safety Check 1: TMS Connection / Market Data Staleness
+        # Mandatory Risk Engine Validation
         if self.risk_engine:
-            if not self.risk_engine.tms_connection_healthy:
-                return "🔴 <b>TMS CONNECTION ERROR</b>\nOrder was NOT submitted because TMS connection is unhealthy."
+            price_evt = None
+            if self.market_provider:
+                price_evt = await self.market_provider.latest_price(tok.symbol)
+
+            free_qty = None
+            collateral = None
+            if self.broker:
+                try:
+                    positions = await self.broker.get_positions(held_only=True)
+                    for pos in positions:
+                        p_sym = pos.symbol if hasattr(pos, "symbol") else pos.get("symbol", "")
+                        if p_sym.upper() == tok.symbol.upper():
+                            free_qty = float(pos.free_quantity if hasattr(pos, "free_quantity") else pos.get("free_quantity", 0))
+                            break
+                    account_info = await self.broker.get_account()
+                    if account_info and hasattr(account_info, "collateral"):
+                        collateral = float(account_info.collateral)
+                    elif isinstance(account_info, dict):
+                        collateral = float(account_info.get("collateral", 0.0))
+                except Exception as exc:
+                    logger.debug("Non-critical error fetching account/positions for risk check: %s", exc)
+
+            side_enum = Side.BUY if tok.side.upper() == "BUY" else Side.SELL
+            risk_result = self.risk_engine.validate_order(
+                user_id=user_id,
+                symbol=tok.symbol,
+                side=side_enum,
+                quantity=tok.quantity,
+                price=tok.price,
+                price_event=price_evt,
+                free_quantity=free_qty,
+                available_collateral=collateral,
+            )
+
+            if not risk_result.passed:
+                return f"🚫 <b>ORDER BLOCKED BY RISK ENGINE</b>\n{risk_result.reason}"
 
         # Dispatch order via Broker/Execution Engine
         try:
@@ -565,13 +599,22 @@ class TelegramControlBot:
         if self.risk_engine:
             self.risk_engine.set_kill_switch(KillSwitchState.DISABLED)
         await self.notifier.on_kill_switch("DISABLED", triggered_by="Telegram Control")
-        return "🚨 <b>GLOBAL KILL SWITCH ACTIVATED!</b> New automated orders disabled."
+        return (
+            "🚨 <b>GLOBAL KILL SWITCH ACTIVATED!</b>\n"
+            "All NEW automated strategies and manual Telegram orders are blocked.\n"
+            "<i>Note: Existing open orders in TMS remain active unless explicitly cancelled.</i>"
+        )
 
     async def _handle_resume(self) -> str:
         if self.risk_engine:
+            if not self.risk_engine.tms_connection_healthy:
+                return "🔴 <b>CANNOT RESUME:</b> TMS connection is unhealthy. Resolve TMS connection before resuming."
+            if self.risk_engine.circuit_breaker.is_tripped():
+                return "🔴 <b>CANNOT RESUME:</b> Circuit breaker is tripped due to recent execution failures."
             self.risk_engine.set_kill_switch(KillSwitchState.ENABLED)
         await self.notifier.on_kill_switch("ENABLED", triggered_by="Telegram Control")
-        return "🟢 <b>GLOBAL KILL SWITCH RESUMED!</b> Automated execution re-enabled."
+        return "🟢 <b>GLOBAL KILL SWITCH RESUMED!</b> Automated execution and Telegram trading re-enabled."
+
 
     async def _handle_add(self, cmd: ParsedCommand) -> str:
         config = parse_add_strategy_command(cmd.args_str)
