@@ -1,0 +1,180 @@
+"""
+Centralized Risk Engine.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Set
+
+from nepse_tms.market.events import PriceEvent
+from nepse_tms.models import Side
+from nepse_tms.risk.circuit_breaker import CircuitBreaker
+from nepse_tms.risk.enums import KillSwitchState
+from nepse_tms.risk.reservation import QuantityReservationManager
+from nepse_tms.strategy.enums import StrategyState
+from nepse_tms.strategy.models import ExecutionIntent, StrategyConfig
+
+logger = logging.getLogger("nepse_tms.risk.engine")
+
+
+@dataclass
+class RiskCheckResult:
+    """Detailed result of risk engine validation."""
+
+    passed: bool
+    reason: str = "OK"
+    failed_checks: List[str] = field(default_factory=list)
+
+    def __bool__(self) -> bool:
+        return self.passed
+
+
+@dataclass
+class RiskConfig:
+    """Risk parameters and thresholds."""
+
+    automation_enabled: bool = True
+    market_open: bool = True
+    max_price_age_ms: float = 5000.0
+    max_order_value: float = 1_000_000.0
+    max_daily_loss: float = 50_000.0
+    max_trades_per_day: int = 100
+    circuit_breaker_failures: int = 5
+    circuit_breaker_window_sec: float = 60.0
+
+
+class RiskEngine:
+    """
+    Risk Engine evaluating all automated execution intents prior to broker submission.
+
+    RULE: No automated order may reach the broker without passing all 15 risk checks.
+    """
+
+    def __init__(self, config: RiskConfig | None = None) -> None:
+        self.config = config or RiskConfig()
+        self.kill_switch_state = KillSwitchState.ENABLED
+        self.circuit_breaker = CircuitBreaker(
+            failure_threshold=self.config.circuit_breaker_failures,
+            window_seconds=self.config.circuit_breaker_window_sec,
+        )
+        self.reservation_manager = QuantityReservationManager()
+        self.tms_connection_healthy = True
+        self.valid_symbols: Set[str] = set()
+
+        # Realized & unrealized P&L and daily trade counters
+        self.current_daily_loss: float = 0.0
+        self.daily_trade_count: int = 0
+        self.executed_intents: Set[str] = set()
+
+    def set_kill_switch(self, state: KillSwitchState) -> None:
+        """Set global kill switch state."""
+        self.kill_switch_state = state
+        logger.warning("Kill switch set to %s", state.value)
+
+    def record_trade_execution(self, intent_id: str, loss_amount: float = 0.0) -> None:
+        """Record executed trade and update daily loss / trade count trackers."""
+        self.executed_intents.add(intent_id)
+        self.daily_trade_count += 1
+        if loss_amount > 0:
+            self.current_daily_loss += loss_amount
+
+    def validate_intent(
+        self,
+        intent: ExecutionIntent,
+        strategy: StrategyConfig,
+        price_event: PriceEvent,
+        free_quantity: float,
+        board_lot: int = 1,
+        max_allowed_qty: int = 100000,
+    ) -> RiskCheckResult:
+        """
+        Evaluate all 15 risk checks deterministically.
+        """
+        failed: List[str] = []
+
+        # 1. Automation enabled
+        if not self.config.automation_enabled:
+            failed.append("AUTOMATION_DISABLED")
+
+        # 2. Kill switch
+        if self.kill_switch_state == KillSwitchState.DISABLED:
+            failed.append("KILL_SWITCH_DISABLED")
+
+        # 3. Circuit breaker
+        if self.circuit_breaker.is_tripped():
+            failed.append("CIRCUIT_BREAKER_TRIPPED")
+
+        # 4. Market open
+        if not self.config.market_open:
+            failed.append("MARKET_CLOSED")
+
+        # 5. Market data fresh
+        if price_event.is_stale(self.config.max_price_age_ms):
+            failed.append(f"STALE_MARKET_DATA ({price_event.age_ms:.2f}ms)")
+
+        # 6. TMS connection healthy
+        if not self.tms_connection_healthy:
+            failed.append("TMS_CONNECTION_UNHEALTHY")
+
+        # 7. Symbol valid
+        if self.valid_symbols and intent.symbol.upper() not in self.valid_symbols:
+            failed.append(f"INVALID_SYMBOL_{intent.symbol}")
+
+        # 8. Quantity valid
+        if intent.quantity <= 0:
+            failed.append("QUANTITY_NON_POSITIVE")
+        if board_lot > 0 and intent.quantity % board_lot != 0:
+            failed.append(f"QUANTITY_NOT_BOARD_LOT_MULTIPLE_{board_lot}")
+        if max_allowed_qty > 0 and intent.quantity > max_allowed_qty:
+            failed.append(f"QUANTITY_EXCEEDS_MAX_{max_allowed_qty}")
+
+        # 9. Sufficient free quantity & reservation check (for SELL)
+        if intent.side == Side.SELL:
+            available_free = self.reservation_manager.get_available_free(
+                intent.symbol, int(free_quantity)
+            )
+            if intent.quantity > available_free:
+                failed.append(
+                    f"INSUFFICIENT_FREE_QUANTITY (available {available_free}, needed {intent.quantity})"
+                )
+
+        # 10. Strategy is armed / watching
+        if strategy.status not in (StrategyState.ARMED, StrategyState.WATCHING, StrategyState.TRIGGERED):
+            failed.append(f"STRATEGY_NOT_ARMED_{strategy.status.value}")
+
+        # 11. Strategy has not already executed this intent
+        if intent.execution_id in self.executed_intents:
+            failed.append("STRATEGY_ALREADY_EXECUTED")
+
+        # 12. Daily loss limit
+        if self.current_daily_loss >= self.config.max_daily_loss:
+            failed.append(f"DAILY_LOSS_LIMIT_EXCEEDED ({self.current_daily_loss:.2f})")
+
+        # 13. Maximum order value
+        order_value = intent.quantity * intent.limit_price
+        if order_value > self.config.max_order_value:
+            failed.append(f"MAX_ORDER_VALUE_EXCEEDED ({order_value:.2f} > {self.config.max_order_value:.2f})")
+
+        # 14. Maximum trades per day
+        if self.daily_trade_count >= self.config.max_trades_per_day:
+            failed.append("MAX_DAILY_TRADES_EXCEEDED")
+
+        if failed:
+            reason = f"Risk checks failed: {'; '.join(failed)}"
+            logger.warning("Intent %s rejected by Risk Engine: %s", intent.execution_id, reason)
+            return RiskCheckResult(passed=False, reason=reason, failed_checks=failed)
+
+        # Reserve quantity for SELL orders if passed
+        if intent.side == Side.SELL:
+            reserved_ok = self.reservation_manager.reserve(
+                intent.symbol, intent.execution_id, intent.quantity, int(free_quantity)
+            )
+            if not reserved_ok:
+                failed.append("QUANTITY_RESERVATION_RACE_FAILED")
+                reason = f"Risk checks failed: {'; '.join(failed)}"
+                return RiskCheckResult(passed=False, reason=reason, failed_checks=failed)
+
+        return RiskCheckResult(passed=True, reason="OK")
