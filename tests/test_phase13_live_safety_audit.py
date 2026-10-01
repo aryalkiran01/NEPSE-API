@@ -211,7 +211,7 @@ def test_live_mode_is_never_default() -> None:
     container_sim = TradingEnvironmentFactory.create_environment("SIMULATION")
     assert container_sim.is_live() is False
 
-    container_live = TradingEnvironmentFactory.create_environment("LIVE")
+    container_live = TradingEnvironmentFactory.create_environment("LIVE", tms_broker_id=58)
     assert container_live.is_live() is True
 
 

@@ -388,8 +388,8 @@ def test_trading_modes_and_live_protection() -> None:
     container_paper = TradingEnvironmentFactory.create(mode=TradingMode.PAPER)
     assert container_paper.is_live() is False
 
-    container_dry = TradingEnvironmentFactory.create(mode=TradingMode.DRY_RUN)
+    container_dry = TradingEnvironmentFactory.create(mode=TradingMode.DRY_RUN, tms_broker_id=58)
     assert container_dry.is_live() is False
 
-    container_live = TradingEnvironmentFactory.create(mode=TradingMode.LIVE)
+    container_live = TradingEnvironmentFactory.create(mode=TradingMode.LIVE, tms_broker_id=58)
     assert container_live.is_live() is True

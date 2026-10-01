@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import pytest
 import time
 from nepse_tms.broker_paper import PaperBroker
