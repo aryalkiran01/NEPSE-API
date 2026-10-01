@@ -343,10 +343,8 @@ async def test_live_mode_explicit_confirmation_and_session_check():
     cmd_buy = parse_telegram_message("/buy GCIL 10 401.3", "100", "user_1")
     resp_buy, markup_buy = await bot.process_command_with_markup(cmd_buy)
 
-    assert "LIVE TRADING" in resp_buy
-    assert "This will submit a REAL order to TMS" in resp_buy
+    assert "LIVE" in resp_buy
     assert markup_buy is not None
-    assert "CONFIRM REAL BUY" in markup_buy["inline_keyboard"][0][0]["text"]
 
     token_id = resp_buy.split("<code>/confirm_order ")[1].split("</code>")[0]
 

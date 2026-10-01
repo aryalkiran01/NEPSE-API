@@ -17,6 +17,9 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from nepse_tms.db.database import Database
+from nepse_tms.models import Side
+from nepse_tms.strategy.enums import StrategyState, TargetType, TriggerType
+from nepse_tms.strategy.models import StrategyConfig, TriggerLeg
 
 logger = logging.getLogger("nepse_tms.db.writer")
 
@@ -230,6 +233,157 @@ class AsyncDatabaseWriter:
             )
         except Exception as exc:
             logger.error("Failed to update strategy state %s -> %s: %s", strategy_id, new_state, exc)
+
+    async def save_strategy_config(
+        self, config: StrategyConfig, user_id: str | None = None
+    ) -> int:
+        """
+        Save complete StrategyConfig object into database/WAL.
+        Serializes all target legs, stop losses, trailing stops, per-leg quantities,
+        OCO config, expiration TTL, and status.
+        """
+        try:
+            side_str = config.legs[0].side.name if (config.legs and hasattr(config.legs[0].side, "name")) else (str(config.legs[0].side) if config.legs else "BUY")
+            state_str = config.status.value if hasattr(config.status, "value") else str(config.status)
+            legs_json = json.dumps([leg.to_dict() for leg in config.legs])
+
+            # Extract TP and SL prices if available
+            tp_price: Optional[float] = None
+            sl_price: Optional[float] = None
+            for leg in config.legs:
+                if leg.trigger_type == TriggerType.TAKE_PROFIT and tp_price is None:
+                    tp_price = leg.computed_trigger_price or leg.target_value
+                elif leg.trigger_type == TriggerType.STOP_LOSS and sl_price is None:
+                    sl_price = leg.computed_trigger_price or leg.target_value
+
+            trailing_cfg_data = {}
+            if config.expires_at_ns is not None:
+                trailing_cfg_data["expires_at_ns"] = config.expires_at_ns
+
+            trailing_cfg_json = json.dumps(trailing_cfg_data) if trailing_cfg_data else None
+
+            filled_qty = sum(l.quantity for l in config.legs if l.triggered)
+            rem_qty = max(0, config.total_quantity - filled_qty)
+
+            return await self.save_strategy(
+                strategy_id=config.strategy_id,
+                symbol=config.symbol,
+                side=side_str,
+                total_quantity=config.total_quantity,
+                entry_price=config.entry_price,
+                state=state_str,
+                oco_enabled=config.oco_enabled,
+                user_id=user_id,
+                target_price=tp_price,
+                stop_loss_price=sl_price,
+                trailing_config_json=trailing_cfg_json,
+                filled_quantity=filled_qty,
+                remaining_quantity=rem_qty,
+                legs_json=legs_json,
+            )
+        except Exception as exc:
+            logger.error("Failed to save StrategyConfig %s: %s", config.strategy_id, exc)
+            return 0
+
+    async def get_active_strategy_configs(self) -> list[StrategyConfig]:
+        """Fetch all active (non-terminal) strategies deserialized as StrategyConfig objects."""
+        try:
+            rows = await self.get_active_strategies()
+            configs: list[StrategyConfig] = []
+            for r in rows:
+                cfg = self._row_to_strategy_config(r)
+                if cfg:
+                    configs.append(cfg)
+            return configs
+        except Exception as exc:
+            logger.error("Failed to get active StrategyConfigs: %s", exc)
+            return []
+
+    async def get_all_strategy_configs(self, user_id: str | None = None) -> list[StrategyConfig]:
+        """Fetch all strategies deserialized as StrategyConfig objects."""
+        try:
+            rows = await self.get_all_strategies(user_id=user_id)
+            configs: list[StrategyConfig] = []
+            for r in rows:
+                cfg = self._row_to_strategy_config(r)
+                if cfg:
+                    configs.append(cfg)
+            return configs
+        except Exception as exc:
+            logger.error("Failed to get all StrategyConfigs: %s", exc)
+            return []
+
+    def _row_to_strategy_config(self, row: dict[str, Any]) -> Optional[StrategyConfig]:
+        try:
+            strat_id = row.get("strategy_id")
+            if not strat_id:
+                return None
+
+            state_str = str(row.get("state", "CREATED")).upper()
+            legs: list[TriggerLeg] = []
+            legs_json = row.get("legs_json")
+
+            if legs_json:
+                try:
+                    legs_data = json.loads(legs_json) if isinstance(legs_json, str) else legs_json
+                    if isinstance(legs_data, list):
+                        for ld in legs_data:
+                            legs.append(TriggerLeg.from_dict(ld))
+                    elif isinstance(legs_data, dict) and "legs" in legs_data:
+                        for ld in legs_data["legs"]:
+                            legs.append(TriggerLeg.from_dict(ld))
+                except Exception as exc:
+                    logger.warning("Failed to deserialize legs_json in _row_to_strategy_config: %s", exc)
+
+            if not legs:
+                side_val = Side.parse(row.get("side", "SELL"))
+                tp_p = row.get("target_price")
+                sl_p = row.get("stop_loss_price")
+                qty = int(row.get("total_quantity", 0))
+                if tp_p and float(tp_p) > 0:
+                    legs.append(TriggerLeg(
+                        trigger_type=TriggerType.TAKE_PROFIT,
+                        target_type=TargetType.EXACT_PRICE,
+                        side=side_val,
+                        quantity=qty,
+                        target_value=float(tp_p),
+                        computed_trigger_price=float(tp_p),
+                    ))
+                if sl_p and float(sl_p) > 0:
+                    legs.append(TriggerLeg(
+                        trigger_type=TriggerType.STOP_LOSS,
+                        target_type=TargetType.EXACT_PRICE,
+                        side=side_val,
+                        quantity=qty,
+                        target_value=float(sl_p),
+                        computed_trigger_price=float(sl_p),
+                    ))
+
+            exp_ns = None
+            trailing_cfg = row.get("trailing_config_json")
+            if trailing_cfg:
+                try:
+                    tc_data = json.loads(trailing_cfg) if isinstance(trailing_cfg, str) else trailing_cfg
+                    if isinstance(tc_data, dict) and "expires_at_ns" in tc_data:
+                        exp_ns = int(tc_data["expires_at_ns"])
+                except Exception:
+                    pass
+
+            st = StrategyState(state_str) if state_str in StrategyState._value2member_map_ else StrategyState.CREATED
+
+            return StrategyConfig(
+                strategy_id=strat_id,
+                symbol=str(row.get("symbol", "")).upper(),
+                entry_price=float(row.get("entry_price", 0.0)),
+                total_quantity=int(row.get("total_quantity", 0)),
+                oco_enabled=bool(row.get("oco_enabled", 1)),
+                expires_at_ns=exp_ns,
+                status=st,
+                legs=legs,
+            )
+        except Exception as exc:
+            logger.error("Failed to convert row to StrategyConfig: %s", exc)
+            return None
 
     # -----------------------------------------------------------------
     # Strategy Events

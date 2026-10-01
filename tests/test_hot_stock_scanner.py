@@ -197,3 +197,123 @@ async def test_scanner_never_calls_order_execution():
     # Verify zero calls were made to broker or execution engine
     mock_broker.place_order.assert_not_called()
     mock_execution.execute_manual_order.assert_not_called()
+
+
+def test_historical_cache_with_valid_gcil_style_data_accepted():
+    """1. Historical cache with valid GCIL-style data (>=50 observations) is accepted by scanner."""
+    cache = PriceCache()
+    populate_mock_symbol(cache, "GCIL", 401.3, trend="UP", count=50)
+
+    res = HotStockScanner.scan(cache)
+    all_syms = [item.symbol for item in res["buy_stocks"] + res["sell_stocks"]]
+    assert "GCIL" in all_syms
+    assert res["diagnostics"]["symbols_found_in_cache"] == 1
+
+
+def test_symbol_with_50_observations_calculates_all_indicators():
+    """2. A symbol with >=50 daily observations calculates RSI, MACD, MA20, MA50, and Volume vs Avg."""
+    cache = PriceCache()
+    populate_mock_symbol(cache, "NABIL", 500.0, trend="UP", count=50)
+
+    history = [e.price for e in cache.get_history("NABIL")]
+    volumes = [e.volume for e in cache.get_history("NABIL") if e.volume is not None]
+
+    report = TechnicalSignalService.evaluate("NABIL", history[-1], price_history=history, volume_history=volumes)
+    assert report.rsi is not None
+    assert report.ma20 is not None
+    assert report.ma50 is not None
+    assert report.macd_status != "Insufficient Data"
+    assert report.volume_vs_avg_pct is not None
+
+
+def test_valid_symbols_reach_candidate_scoring():
+    """3. Valid symbols reach candidate scoring and populate diagnostics correctly."""
+    cache = PriceCache()
+    populate_mock_symbol(cache, "AHPC", 300.0, trend="UP", count=55)
+
+    res = HotStockScanner.scan(cache)
+    diag = res["diagnostics"]
+    assert diag["all_indicators_valid_count"] == 1
+    assert diag["non_none_score_count"] == 1
+    assert diag["buy_candidates_count"] >= 1
+
+
+def test_insufficient_history_symbols_excluded():
+    """4. Insufficient-history symbols (<50 observations) remain excluded."""
+    cache = PriceCache()
+    populate_mock_symbol(cache, "SHORT", 200.0, trend="UP", count=10)
+
+    res = HotStockScanner.scan(cache)
+    diag = res["diagnostics"]
+    assert diag["symbols_found_in_cache"] == 1
+    assert diag["all_indicators_valid_count"] == 0
+    assert diag["failing_ma50_count"] == 1
+    all_syms = [item.symbol for item in res["buy_stocks"] + res["sell_stocks"]]
+    assert "SHORT" not in all_syms
+
+
+def test_no_synthetic_history_is_created():
+    """5. Insufficient history symbols do not create synthetic history or fake observations."""
+    cache = PriceCache()
+    cache.update(PriceEvent("SPARSE", price=100.0, volume=500.0, observation_timestamp="2026-09-01"))
+
+    hist = cache.get_history("SPARSE")
+    assert len(hist) == 1
+
+    res = HotStockScanner.scan(cache)
+    assert "SPARSE" not in [item.symbol for item in res["buy_stocks"] + res["sell_stocks"]]
+    # Confirm history length remained exactly 1 (no synthetic expansion)
+    assert len(cache.get_history("SPARSE")) == 1
+
+
+def test_hot_scans_full_eligible_universe():
+    """6. /hot scans the full eligible universe present in PriceCache."""
+    cache = PriceCache()
+    populate_mock_symbol(cache, "SYM1", 100.0, trend="UP", count=50)
+    populate_mock_symbol(cache, "SYM2", 200.0, trend="DOWN", count=50)
+    populate_mock_symbol(cache, "SYM3", 300.0, trend="FLAT", count=50)
+
+    res = HotStockScanner.scan(cache)
+    diag = res["diagnostics"]
+    assert diag["total_eligible_symbols"] == 3
+    assert diag["symbols_found_in_cache"] == 3
+
+
+def test_none_indicators_never_become_fake_zero_values():
+    """7. None indicators are never converted to fake zero values."""
+    report = TechnicalSignalService.evaluate("ZERO_TEST", 100.0, price_history=[100.0] * 10, volume_history=[10.0] * 10)
+    assert report.rsi is None
+    assert report.ma20 is None
+    assert report.ma50 is None
+    assert report.macd_status == "Insufficient Data"
+
+    # Confirm formatting displays Insufficient Data rather than 0.0
+    formatted = report.to_formatted_str()
+    assert "RSI (14): Insufficient Data" in formatted
+    assert "20 MA: Insufficient Data" in formatted
+
+
+@pytest.mark.anyio
+async def test_empty_candidate_results_do_not_crash_telegram():
+    """8. Empty candidate results format gracefully without crashing Telegram."""
+    bot = TelegramControlBot()
+    cmd = parse_telegram_message("/hot", "123", "456")
+
+    resp = await bot.process_command(cmd)
+    assert "TOP 10 HOT BUY STOCKS" in resp
+    assert isinstance(resp, str)
+
+
+def test_buy_and_sell_candidates_produced_when_valid_fixture_data_supports_them():
+    """9. BUY and SELL candidates are produced when valid fixture data supports them."""
+    cache = PriceCache()
+    populate_mock_symbol(cache, "BULL", 100.0, trend="UP", count=60)
+    populate_mock_symbol(cache, "BEAR", 500.0, trend="DOWN", count=60)
+
+    res = HotStockScanner.scan(cache)
+    buy_syms = [item.symbol for item in res["buy_stocks"]]
+    sell_syms = [item.symbol for item in res["sell_stocks"]]
+
+    assert "BULL" in buy_syms
+    assert "BEAR" in sell_syms
+

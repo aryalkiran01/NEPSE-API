@@ -93,7 +93,7 @@ async def test_automated_strategy_through_execution_engine():
 @pytest.mark.anyio
 async def test_unknown_state_on_timeout_and_reconciliation():
     class TimeoutBroker(PaperBroker):
-        async def place_order(self, side: str | Side, symbol: str, quantity: int, price: float) -> OrderResult:
+        async def place_order(self, side: str | Side, symbol: str, quantity: int, price: float, order_mode: str = "NORMAL", **kwargs) -> OrderResult:
             raise UnknownOrderStateError("HTTP gateway timeout connecting to TMS")
 
     risk = RiskEngine()

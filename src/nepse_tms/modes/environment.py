@@ -110,6 +110,23 @@ class DryRunBrokerWrapper(AsyncBroker):
             order_mode=order_mode,
         )
 
+    async def after_market_order(
+        self,
+        side: Side | str,
+        symbol: str,
+        quantity: int,
+        price: float,
+        *,
+        dry_run: bool = True,
+    ) -> OrderResult:
+        return await self.inner_broker.after_market_order(
+            side=side,
+            symbol=symbol,
+            quantity=quantity,
+            price=price,
+            dry_run=True,
+        )
+
     async def cancel_order(self, exchange_order_id: str) -> bool:
         logger.info("DRY_RUN: Order cancellation request simulated for %s", exchange_order_id)
         return True

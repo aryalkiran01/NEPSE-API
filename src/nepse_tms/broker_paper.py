@@ -133,6 +133,25 @@ class PaperBroker(AsyncBroker):
     async def get_ltp(self, symbol: str) -> float:
         return 1000.0
 
+    async def after_market_order(
+        self,
+        side: Side | str,
+        symbol: str,
+        quantity: int,
+        price: float,
+        *,
+        dry_run: bool = False,
+    ) -> OrderResult:
+        """Simulated Paper Broker After Market Order execution."""
+        return await self.place_order(
+            side=side,
+            symbol=symbol,
+            quantity=quantity,
+            price=price,
+            dry_run=dry_run,
+            order_mode="AMO",
+        )
+
     async def place_order(
         self,
         side: Side | str,
@@ -186,10 +205,17 @@ class PaperBroker(AsyncBroker):
         )
 
     async def cancel_order(self, exchange_order_id: str) -> bool:
+        import dataclasses
+        found = False
+        new_orders = []
         for o in self._orders:
             if o.exchange_order_id == exchange_order_id:
-                return True
-        return False
+                new_orders.append(dataclasses.replace(o, status="CANCELLED"))
+                found = True
+            else:
+                new_orders.append(o)
+        self._orders = new_orders
+        return found
 
     async def reconcile(self) -> ReconciliationResult:
         return ReconciliationResult(

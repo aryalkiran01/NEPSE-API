@@ -9,8 +9,10 @@ import time
 from collections import deque
 from typing import Any, Dict, List, Optional
 
+import nepse_tms.market.base as base_module
+import nepse_tms.market.session as session_module
 from nepse_tms.market.events import PriceEvent
-from nepse_tms.market.session import get_nepse_market_status
+from nepse_tms.market.validation import is_valid_market_price
 
 logger = logging.getLogger("nepse_tms.market.price_cache")
 
@@ -18,9 +20,10 @@ logger = logging.getLogger("nepse_tms.market.price_cache")
 class PriceCache:
     """
     In-memory price cache for ultra-fast hot path reads without DB overhead.
+    Strictly isolates current live market snapshot (_cache) from historical daily series (_history).
     """
 
-    def __init__(self, default_max_age_ms: float = 5000.0, history_len: int = 200) -> None:
+    def __init__(self, default_max_age_ms: float = 30000.0, history_len: int = 200) -> None:
         self.default_max_age_ms = default_max_age_ms
         self.history_len = history_len
         self._cache: Dict[str, PriceEvent] = {}
@@ -41,36 +44,67 @@ class PriceCache:
                 )
                 return
 
-        self._cache[symbol] = event
+        valid_price = is_valid_market_price(
+            event.price,
+            open_price=event.open_price,
+            high_price=event.high_price,
+            low_price=event.low_price,
+            close_price=event.close_price,
+            dpr_low=event.dpr_low,
+            dpr_high=event.dpr_high,
+        )
+
+        # Do not allow invalid placeholder prices (e.g. 100.0 outside day range) to overwrite valid cached prices
+        if not valid_price and event.data_quality not in ("PREVIOUS_SESSION", "CACHED_FALLBACK"):
+            if existing and is_valid_market_price(
+                existing.price,
+                open_price=event.open_price or existing.open_price,
+                high_price=event.high_price or existing.high_price,
+                low_price=event.low_price or existing.low_price,
+                close_price=event.close_price or existing.close_price,
+                dpr_low=event.dpr_low or existing.dpr_low,
+                dpr_high=event.dpr_high or existing.dpr_high,
+            ):
+                return
+
+        # If incoming event is historical/fallback but we already have a fresh live event in _cache, do not overwrite _cache
+        if existing and existing.source != "NEPSE_HISTORICAL" and event.source == "NEPSE_HISTORICAL":
+            pass  # preserve live observation in _cache
+        else:
+            self._cache[symbol] = event
+
+        if not valid_price:
+            return
 
         if symbol not in self._history:
             self._history[symbol] = deque(maxlen=self.history_len)
             self._history[symbol].append(event)
             self._duplicate_counts[symbol] = 0
-        else:
-            last = self._history[symbol][-1]
-            is_new_obs = (
-                event.price != last.price
-                or event.volume != last.volume
-                or event.turnover != last.turnover
-            )
-            if not is_new_obs:
-                evt_obs = event.observation_timestamp
-                last_obs = last.observation_timestamp
-                # Genuine exchange observation timestamp changing is considered a new observation ONLY if
-                # it is present on both, distinct from local polling time (timestamp_ns), and changed.
-                if (
-                    evt_obs is not None
-                    and last_obs is not None
-                    and evt_obs != event.timestamp_ns
-                    and evt_obs != last_obs
-                ):
-                    is_new_obs = True
+            return
 
-            if is_new_obs:
-                self._history[symbol].append(event)
-            else:
-                self._duplicate_counts[symbol] = self._duplicate_counts.get(symbol, 0) + 1
+        last = self._history[symbol][-1]
+        is_new_obs = (
+            event.price != last.price
+            or event.volume != last.volume
+            or event.turnover != last.turnover
+        )
+        if not is_new_obs:
+            evt_obs = event.observation_timestamp
+            last_obs = last.observation_timestamp
+            # Genuine exchange observation timestamp changing is considered a new observation ONLY if
+            # it is present on both, distinct from local polling time (timestamp_ns), and changed.
+            if (
+                evt_obs is not None
+                and last_obs is not None
+                and evt_obs != event.timestamp_ns
+                and evt_obs != last_obs
+            ):
+                is_new_obs = True
+
+        if is_new_obs:
+            self._history[symbol].append(event)
+        else:
+            self._duplicate_counts[symbol] = self._duplicate_counts.get(symbol, 0) + 1
 
     def merge_historical_events(self, symbol: str, historical_events: List[PriceEvent]) -> None:
         """
@@ -123,11 +157,11 @@ class PriceCache:
         self._history[symbol] = deque(deduped_events[-self.history_len:], maxlen=self.history_len)
         self._duplicate_counts[symbol] = dup_count
 
-        # Ensure latest event is set in _cache
-        if deduped_events:
-            self._cache[symbol] = deduped_events[-1]
-
-
+        # Ensure latest event is set in _cache only if _cache is empty or was historical
+        cached = self._cache.get(symbol)
+        if cached is None or cached.source == "NEPSE_HISTORICAL":
+            if deduped_events:
+                self._cache[symbol] = deduped_events[-1]
 
     def get(self, symbol: str) -> Optional[PriceEvent]:
         """Fetch the latest cached price event regardless of age."""
@@ -140,23 +174,102 @@ class PriceCache:
         evt = self.get(symbol)
         return float(evt.price) if evt and evt.price is not None else None
 
+    def get_latest_completed_session(self, symbol: str) -> Optional[PriceEvent]:
+        """
+        Fetch the PriceEvent representing the latest completed trading session for a symbol.
+        Searches backwards in chronological history for genuine historical session observations.
+        Excludes closed-market placeholder events (e.g. LTP 100.0).
+        """
+        symbol = symbol.strip().upper()
+        history_deque = self._history.get(symbol)
+        if history_deque:
+            for evt in reversed(history_deque):
+                # Check for explicit historical data source
+                if evt.source == "NEPSE_HISTORICAL":
+                    if evt.close_price is not None and evt.close_price > 0:
+                        return evt
+                    if evt.price is not None and evt.price > 0:
+                        return evt
+                # Check if event has a completed session close_price
+                elif evt.close_price is not None and evt.close_price > 0 and evt.close_price != 100.0:
+                    return evt
+                # If event has a genuine observation date and is not a closed placeholder 100.0
+                elif evt.observation_timestamp and evt.price is not None and evt.price > 0 and evt.price != 100.0:
+                    return evt
+
+        # Fallback to _cache if it contains historical close data
+        cached = self._cache.get(symbol)
+        if cached:
+            if cached.source == "NEPSE_HISTORICAL":
+                if cached.close_price is not None and cached.close_price > 0:
+                    return cached
+                if cached.price is not None and cached.price > 0:
+                    return cached
+            elif cached.close_price is not None and cached.close_price > 0 and cached.close_price != 100.0:
+                return cached
+
+        return None
+
+    def get_previous_close(self, symbol: str) -> Optional[float]:
+        """
+        Retrieve the genuine previous trading session close price for a symbol.
+        Returns None if missing or unavailable (fail-closed).
+        """
+        symbol = symbol.strip().upper()
+        cached = self._cache.get(symbol)
+        if cached and cached.close_price is not None and cached.close_price > 0 and cached.close_price != 100.0:
+            return float(cached.close_price)
+
+        evt = self.get_latest_completed_session(symbol)
+        if evt is None:
+            return None
+        price = evt.close_price if evt.close_price is not None and evt.close_price > 0 else evt.price
+        return float(price) if price and price > 0 else None
+
+    def get_amo_price_range(self, symbol: str) -> Optional[tuple[float, float, float]]:
+        """
+        Calculate the acceptable AMO price range for a symbol based on previous completed session close:
+        amo_low = round(previous_close * 0.85, 2)
+        amo_high = round(previous_close * 1.15, 2)
+        Returns (previous_close, amo_low, amo_high) or None if previous close is missing.
+        """
+        prev = self.get_previous_close(symbol)
+        if prev is None or prev <= 0:
+            return None
+        amo_low = round(prev * 0.85, 2)
+        amo_high = round(prev * 1.15, 2)
+        return (prev, amo_low, amo_high)
+
     def get_valid(
         self, symbol: str, max_age_ms: Optional[float] = None
     ) -> Optional[PriceEvent]:
         """
-        Fetch the latest price event ONLY if it is not stale.
-        Returns None if missing or stale.
+        Fetch the latest price event ONLY if it is not stale, has a valid price, and is not a closed-market placeholder.
+        Returns None if missing, stale, or invalid.
         """
         event = self.get(symbol)
-        if event is None:
+        if event is None or event.price is None or event.price <= 0:
+            return None
+        if event.data_quality in ("INVALID", "NO_USABLE_PRICE"):
+            return None
+        if not is_valid_market_price(
+            event.price,
+            open_price=event.open_price,
+            high_price=event.high_price,
+            low_price=event.low_price,
+            close_price=event.close_price,
+            dpr_low=event.dpr_low,
+            dpr_high=event.dpr_high,
+        ):
             return None
         max_age = max_age_ms if max_age_ms is not None else self.default_max_age_ms
         if event.is_stale(max_age):
             logger.warning(
-                "Stale price detected for %s (age %.2f ms > max %.2f ms)",
+                "Stale price detected for %s (age %.2f ms > max %.2f ms, quality: %s)",
                 symbol,
                 event.age_ms,
                 max_age,
+                event.data_quality,
             )
             return None
         return event
@@ -257,7 +370,8 @@ class PriceCache:
 
         stale = event.is_stale(max_age)
         to = event.turnover or (event.price * (event.volume or 1.0))
-        session_info = get_nepse_market_status()
+        session_info = base_module.get_nepse_market_status()
+        prev_close = self.get_previous_close(symbol)
 
         return {
             "symbol": event.symbol,
@@ -270,6 +384,13 @@ class PriceCache:
             "high_price": event.high_price,
             "low_price": event.low_price,
             "close_price": event.close_price,
+            "previous_close": prev_close,
+            "source": event.source,
+            "price_source": event.price_source or event.source,
+            "data_quality": event.data_quality,
+            "dpr_low": event.dpr_low,
+            "dpr_high": event.dpr_high,
+            "observation_timestamp": event.observation_timestamp,
             "market_status": session_info["status_formatted"],
             "session_status": session_info["status"],
             "last_update_timestamp_ns": event.timestamp_ns,
@@ -319,4 +440,3 @@ class PriceCache:
         self._cache.clear()
         self._history.clear()
         self._duplicate_counts.clear()
-

@@ -60,10 +60,33 @@ class Security:
     dpr_low: float
     dpr_high: float
     name: str | None = None
+    previous_close: float | None = None
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @property
+    def amo_low(self) -> float | None:
+        """AMO lower limit: previous_close * 0.85 (rounded to 2 decimal places)."""
+        if self.previous_close is not None and self.previous_close > 0:
+            return round(self.previous_close * 0.85, 2)
+        return None
+
+    @property
+    def amo_high(self) -> float | None:
+        """AMO upper limit: previous_close * 1.15 (rounded to 2 decimal places)."""
+        if self.previous_close is not None and self.previous_close > 0:
+            return round(self.previous_close * 1.15, 2)
+        return None
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> "Security":
+        raw_prev = data.get("previousClose") or data.get("previousDayClosePrice") or data.get("closePrice")
+        prev_close_val: float | None = None
+        if raw_prev is not None:
+            try:
+                prev_close_val = float(raw_prev)
+            except (ValueError, TypeError):
+                prev_close_val = None
+
         return cls(
             symbol=data["symbol"],
             id=data["id"],
@@ -75,6 +98,7 @@ class Security:
             dpr_low=data.get("dprRangeLow", 0.0),
             dpr_high=data.get("dprRangeHigh", 0.0),
             name=data.get("securityName"),
+            previous_close=prev_close_val,
             raw=data,
         )
 
@@ -345,15 +369,31 @@ class AccountSnapshot:
     def get_free_quantity(self, symbol: str) -> float:
         sym = symbol.strip().upper()
         for h in self.holdings:
-            if h.symbol.strip().upper() == sym:
-                return float(h.free_quantity)
+            h_sym = (h.symbol if hasattr(h, "symbol") else (h.get("symbol") or h.get("scripCode") or "")).strip().upper()
+            if h_sym == sym:
+                if hasattr(h, "free_quantity"):
+                    return float(h.free_quantity)
+                elif isinstance(h, dict):
+                    fq = h.get("free_quantity")
+                    if fq is not None:
+                        return float(fq)
+                    fq_api = h.get("freeQuantity")
+                    if fq_api is not None:
+                        return float(fq_api)
+                    tq = h.get("total_quantity") or h.get("totalQuantity") or h.get("quantity")
+                    if tq is not None:
+                        return float(tq)
         return 0.0
 
     def get_holding(self, symbol: str) -> Holding | None:
         sym = symbol.strip().upper()
         for h in self.holdings:
-            if h.symbol.strip().upper() == sym:
-                return h
+            h_sym = (h.symbol if hasattr(h, "symbol") else (h.get("symbol") or h.get("scripCode") or "")).strip().upper()
+            if h_sym == sym:
+                if isinstance(h, Holding):
+                    return h
+                elif isinstance(h, dict):
+                    return Holding.from_api(h)
         return None
 
 

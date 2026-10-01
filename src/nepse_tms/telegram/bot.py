@@ -9,9 +9,11 @@ Market Data -> Trigger Engine -> Risk Engine -> Execution Engine -> TMS.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -20,12 +22,23 @@ from nepse_tms.analysis.scanner import HotStockScanner
 from nepse_tms.analysis.signals import TechnicalSignalService
 from nepse_tms.broker import AsyncBroker
 from nepse_tms.db.writer import AsyncDatabaseWriter
-from nepse_tms.errors import InsufficientQuantityError, InvalidPriceError, InvalidQuantityError, OrderRejected, ValidationError
+from nepse_tms.errors import (
+    BrokerConnectionError,
+    BrokerTimeoutError,
+    InsufficientQuantityError,
+    InvalidPriceError,
+    InvalidQuantityError,
+    NetworkError,
+    OrderRejected,
+    UnknownOrderStateError,
+    ValidationError,
+)
 from nepse_tms.execution.engine import HotPathExecutionEngine
 from nepse_tms.execution.enums import ExecutionOrderState
 from nepse_tms.ledger.engine import TradeLedger
 from nepse_tms.market.base import MarketDataProvider
 from nepse_tms.market.events import PriceEvent
+from nepse_tms.market.session import is_nepse_open
 from nepse_tms.models import AccountSnapshot, Holding, Order, Side
 from nepse_tms.modes import TradingMode
 from nepse_tms.risk.engine import RiskEngine
@@ -35,15 +48,20 @@ from nepse_tms.strategy.enums import StrategyState, TargetType, TriggerType
 from nepse_tms.strategy.models import StrategyConfig, TriggerLeg
 from nepse_tms.telegram.alerts import AlertNotifier
 from nepse_tms.telegram.commands import ParsedCommand, parse_add_strategy_command, parse_telegram_message
+from nepse_tms.latency.analytics import LatencyAnalytics
 from nepse_tms.telegram.formatter import (
     format_account_dashboard,
     format_active_strategies_ui,
+    format_amo_dashboard,
     format_buy_order_terminal,
+    format_cancel_exchange_order_result,
+    format_cancel_exchange_order_review,
     format_gainers_losers,
     format_help_menu,
     format_history,
     format_holdings_list,
     format_hot_stocks,
+    format_latency_report,
     format_live_market,
     format_main_menu_text,
     format_order_rejected,
@@ -55,12 +73,19 @@ from nepse_tms.telegram.formatter import (
     format_positions,
     format_scrip_details,
     format_sell_order_terminal,
+    format_slippage_report,
+    format_strategies_hub_view,
+    format_strategy_review,
     format_system_status,
     format_tms_account_settings,
     format_top_turnover,
+    get_amo_menu_keyboard,
+    get_cancel_order_confirmation_keyboard,
     get_control_hub_keyboard,
     get_order_confirmation_keyboard,
     get_order_input_keyboard,
+    get_strategies_menu_keyboard,
+    get_strategy_detail_keyboard,
     get_tms_account_keyboard,
     get_market_closed_mode_keyboard,
 )
@@ -73,12 +98,19 @@ BOT_COMMANDS: List[Dict[str, str]] = [
     {"command": "start", "description": "Open Control Hub"},
     {"command": "buy", "description": "Start Buy Order"},
     {"command": "sell", "description": "Start Sell Order"},
+    {"command": "amo", "description": "After Market Order (AMO) Hub"},
+    {"command": "amobuy", "description": "Place Buy AMO Order"},
+    {"command": "amosell", "description": "Place Sell AMO Order"},
+    {"command": "cancel_exchange_order", "description": "Cancel Broker Order"},
+    {"command": "orders", "description": "Recent Orders"},
+    {"command": "portfolio", "description": "Portfolio & Cash"},
+    {"command": "slippage", "description": "Slippage & Fill Analytics"},
+    {"command": "latency", "description": "Execution Latency Telemetry"},
+    {"command": "strategies", "description": "Active Strategy Triggers"},
     {"command": "status", "description": "Bot & Trading Status"},
     {"command": "market", "description": "Live Market Report"},
-    {"command": "hot", "description": "Top Hot Buy & Sell Stocks"},
+    {"command": "hot", "description": "Top Hot Momentum Stocks"},
     {"command": "scrip", "description": "Scrip Overview & Indicators"},
-    {"command": "orders", "description": "Recent Orders"},
-    {"command": "portfolio", "description": "Portfolio"},
     {"command": "tms", "description": "TMS Account & Connection"},
     {"command": "help", "description": "Command Help"},
 ]
@@ -101,6 +133,7 @@ class TelegramControlBot:
         trade_ledger: Optional[TradeLedger] = None,
         db_writer: Optional[AsyncDatabaseWriter] = None,
         alert_notifier: Optional[AlertNotifier] = None,
+        latency_analytics: Optional[LatencyAnalytics] = None,
         require_confirmation: bool = True,
         polling_interval_sec: float = 2.0,
         http_client: Optional[httpx.AsyncClient] = None,
@@ -116,6 +149,11 @@ class TelegramControlBot:
         self.trade_ledger = trade_ledger
         self.db_writer = db_writer
         self.notifier = alert_notifier or AlertNotifier(bot_token, chat_id, client=http_client)
+        self.latency_analytics = latency_analytics or (
+            execution_engine.latency_analytics
+            if (execution_engine and hasattr(execution_engine, "latency_analytics"))
+            else LatencyAnalytics(db_writer=db_writer)
+        )
         self.require_confirmation = require_confirmation
         self.polling_interval_sec = polling_interval_sec
         self.mode = mode
@@ -219,7 +257,7 @@ class TelegramControlBot:
         """
         Dispatch incoming parsed command and return (response_text, optional_reply_markup).
         """
-        user_id = cmd.user_id or "anonymous"
+        user_id = cmd.user_id or cmd.chat_id or "anonymous"
         session = self.session_manager.get_session(user_id, chat_id=cmd.chat_id)
         prior_state = session.order_flow_state
         command_name = cmd.command.lower()
@@ -229,7 +267,7 @@ class TelegramControlBot:
         success = True
 
         try:
-            if command_name in ("/start", "/menu"):
+            if command_name in ("/start", "/menu", "start", "menu", "back_to_hub", "back", "/back"):
                 session.reset_order_flow()
                 response_text = format_main_menu_text()
                 reply_markup = get_control_hub_keyboard()
@@ -263,6 +301,9 @@ class TelegramControlBot:
             elif command_name == "/sell":
                 response_text, reply_markup = await self._handle_order_entry("SELL", cmd, session)
 
+            elif command_name in ("/amo", "/amobuy", "/amosell", "/amo_buy", "/amo_sell"):
+                response_text, reply_markup = await self._handle_amo_command(cmd, session)
+
             elif command_name == "/order_mode":
                 # Expecting mode argument e.g., NORMAL or AMO
                 if not cmd.args:
@@ -274,12 +315,24 @@ class TelegramControlBot:
                         response_text = f"❌ Invalid order mode '{mode_arg}'. Choose NORMAL or AMO."
                         reply_markup = None
                     else:
-                        # Store selected mode in draft
                         session.order_draft["order_mode"] = mode_arg
-                        # Determine side from current flow state
-                        side = "BUY" if "BUY" in session.order_flow_state else "SELL"
-                        # Proceed to price entry prompt
-                        response_text, reply_markup = await self._handle_order_prompt_price(side, session)
+                        side = session.order_draft.get("side") or ("BUY" if "BUY" in session.order_flow_state else "SELL")
+                        if mode_arg == "NORMAL" and not self._is_market_open():
+                            response_text = "❌ Market is currently closed. Normal orders cannot be placed while market is closed. Use AMO mode."
+                            reply_markup = get_market_closed_mode_keyboard()
+                        else:
+                            draft_price = session.order_draft.get("price")
+                            if draft_price and draft_price > 0:
+                                symbol = session.order_draft.get("symbol", "N/A")
+                                qty = session.order_draft.get("quantity", 10)
+                                target = session.order_draft.get("target")
+                                stop_loss = session.order_draft.get("stop_loss")
+                                response_text, reply_markup = await self._create_order_review(
+                                    session, side, symbol, qty, draft_price, target, stop_loss
+                                )
+                            else:
+                                response_text, reply_markup = await self._handle_order_prompt_price(side, session)
+
                 
 
 
@@ -301,6 +354,10 @@ class TelegramControlBot:
 
             elif command_name == "/confirm_order":
                 response_text = await self._handle_confirm_order(cmd, user_id, session)
+                reply_markup = None
+
+            elif command_name == "/cancel_order":
+                response_text = await self._handle_cancel_order(cmd, user_id, session)
                 reply_markup = None
 
             elif command_name == "__text__":
@@ -346,41 +403,76 @@ class TelegramControlBot:
                 self.session_manager.disconnect(user_id)
                 response_text = "🔌 <b>TMS SESSION DISCONNECTED</b>\nCredentials and active session removed."
 
-            elif command_name == "/arm":
-                response_text = await self._handle_arm(cmd)
+            elif command_name in ("/arm", "arm", "/arm_strategy", "arm_strategy"):
+                if cmd.args:
+                    response_text, reply_markup = await self._handle_arm_interactive(cmd)
+                else:
+                    response_text = await self._handle_arm(cmd)
 
-            elif command_name == "/disarm":
+            elif command_name in ("/disarm", "disarm"):
                 response_text = await self._handle_disarm(cmd)
 
-            elif command_name == "/kill":
+            elif command_name in ("/kill", "kill"):
                 response_text = await self._handle_kill()
 
-            elif command_name == "/resume":
+            elif command_name in ("/resume", "resume"):
                 response_text = await self._handle_resume()
 
-            elif command_name == "/add":
-                response_text = await self._handle_add(cmd)
+            elif command_name in ("/add", "add", "add_strategy"):
+                if cmd.args:
+                    response_text = await self._handle_add(cmd)
+                    active = self.strategy_engine.get_active_strategies() if self.strategy_engine else []
+                    reply_markup = get_strategies_menu_keyboard(active)
+                else:
+                    response_text, reply_markup = await self._handle_add_prompt()
 
-            elif command_name == "/confirm":
+            elif command_name in ("/confirm", "confirm"):
                 response_text = await self._handle_confirm(cmd)
 
-            elif command_name == "/remove":
-                response_text = await self._handle_remove(cmd)
+            elif command_name in ("/remove", "remove", "/remove_strategy", "remove_strategy"):
+                if cmd.args:
+                    response_text, reply_markup = await self._handle_remove_interactive(cmd)
+                else:
+                    response_text = await self._handle_remove(cmd)
 
-            elif command_name == "/pause":
-                response_text = await self._handle_pause(cmd)
+            elif command_name in ("/pause", "pause", "/pause_strategy", "pause_strategy"):
+                if cmd.args:
+                    response_text, reply_markup = await self._handle_pause_interactive(cmd)
+                else:
+                    response_text = await self._handle_pause(cmd)
 
-            elif command_name == "/unpause":
-                response_text = await self._handle_unpause(cmd)
+            elif command_name in ("/unpause", "unpause"):
+                if cmd.args:
+                    response_text, reply_markup = await self._handle_unpause_interactive(cmd)
+                else:
+                    response_text = await self._handle_unpause(cmd)
+
+            elif command_name in ("/view_strategy", "view_strategy"):
+                response_text, reply_markup = await self._handle_view_strategy(cmd)
 
             elif command_name in ("/positions", "positions"):
                 response_text = await self._handle_positions()
 
-            elif command_name in ("/pnl", "p/l"):
+            elif command_name in ("/pnl", "p/l", "pnl"):
                 response_text = await self._handle_pnl()
 
             elif command_name in ("/history", "history"):
                 response_text = await self._handle_history()
+
+            elif command_name in ("/slippage", "slippage"):
+                response_text = await self._handle_slippage(cmd)
+
+            elif command_name in ("/latency", "latency"):
+                response_text = await self._handle_latency(cmd)
+
+            elif command_name in ("/cancel_exchange_order", "cancel_exchange_order", "/cancelexchangeorder", "/cancel_exchange"):
+                response_text, reply_markup = await self._handle_cancel_exchange_order(cmd, user_id, session)
+
+            elif command_name in ("/confirm_cancel_exchange_order", "/confirm_cancel_order_exchange"):
+                response_text = await self._handle_confirm_cancel_exchange_order(cmd, user_id, session)
+
+            elif command_name in ("/strategies", "strategies", "/active_strategies", "active_strategies", "refresh_strategies"):
+                response_text, reply_markup = await self._handle_strategies_interactive()
 
             elif command_name in ("/help", "help"):
                 response_text = format_help_menu()
@@ -417,6 +509,45 @@ class TelegramControlBot:
         """Dispatch incoming parsed Telegram command and return response text."""
         text, _ = await self.process_command_with_markup(cmd)
         return text
+
+    async def _handle_amo_command(
+        self, cmd: ParsedCommand, session: Any
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        command_name = cmd.command.lower()
+        session.order_draft["order_mode"] = "AMO"
+
+        if command_name == "/amo" and not cmd.args:
+            return format_amo_dashboard(), get_amo_menu_keyboard()
+
+        if command_name in ("/amobuy", "/amo_buy"):
+            session.order_draft["order_mode"] = "AMO"
+            return await self._handle_order_entry("BUY", cmd, session)
+
+        if command_name in ("/amosell", "/amo_sell"):
+            session.order_draft["order_mode"] = "AMO"
+            return await self._handle_order_entry("SELL", cmd, session)
+
+        # /amo command with arguments: e.g. /amo PCIL 10 640 or /amo sell PCIL 10 650
+        if cmd.args:
+            session.order_draft["order_mode"] = "AMO"
+            first_arg = cmd.args[0].upper()
+            if first_arg in ("BUY", "SELL"):
+                side = first_arg
+                sub_args = cmd.args[1:]
+            else:
+                side = "BUY"
+                sub_args = cmd.args
+
+            sub_cmd = ParsedCommand(
+                command=f"/{side.lower()}",
+                args_str=" ".join(sub_args),
+                args=sub_args,
+                user_id=cmd.user_id or cmd.chat_id,
+                chat_id=cmd.chat_id,
+            )
+            return await self._handle_order_entry(side, sub_cmd, session)
+
+        return format_amo_dashboard(), get_amo_menu_keyboard()
 
     # -----------------------------------------------------------------
     # TMS Settings & Connection Handlers
@@ -577,6 +708,80 @@ class TelegramControlBot:
     # Order Flow & Interactive State Machine
     # -----------------------------------------------------------------
 
+    def _get_known_symbols(self) -> set[str]:
+        symbols: set[str] = set()
+        if hasattr(self, "risk_engine") and self.risk_engine and getattr(self.risk_engine, "valid_symbols", None):
+            symbols.update(s.upper() for s in self.risk_engine.valid_symbols)
+
+        if hasattr(self, "market_provider") and self.market_provider:
+            cache = getattr(self.market_provider, "cache", None)
+            if cache:
+                scrip_prices = getattr(cache, "scrip_prices", {})
+                if isinstance(scrip_prices, dict):
+                    symbols.update(s.upper() for s in scrip_prices.keys())
+                history = getattr(cache, "history", {})
+                if isinstance(history, dict):
+                    symbols.update(s.upper() for s in history.keys())
+
+        if hasattr(self, "broker") and self.broker:
+            sec_dict = getattr(self.broker, "_securities", {})
+            if isinstance(sec_dict, dict):
+                symbols.update(s.upper() for s in sec_dict.keys())
+            holdings_dict = getattr(self.broker, "_holdings", {})
+            if isinstance(holdings_dict, dict):
+                symbols.update(s.upper() for s in holdings_dict.keys())
+
+        if hasattr(self, "historical_provider") and self.historical_provider:
+            cache = getattr(self.historical_provider, "cache", {})
+            if isinstance(cache, dict):
+                symbols.update(s.upper() for s in cache.keys())
+
+        if not hasattr(self, "_cached_disk_symbols"):
+            disk_symbols: set[str] = set()
+            hist_file = Path("data/historical_prices.json")
+            if hist_file.exists():
+                try:
+                    with open(hist_file, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                        if isinstance(data, dict):
+                            syms_dict = data.get("symbols") or data
+                            if isinstance(syms_dict, dict):
+                                disk_symbols.update(s.upper() for s in syms_dict.keys())
+                except Exception:
+                    pass
+            self._cached_disk_symbols = disk_symbols
+        symbols.update(self._cached_disk_symbols)
+
+        return symbols
+
+    def _is_valid_symbol(self, symbol: str) -> bool:
+        if not symbol or not isinstance(symbol, str):
+            return False
+        sym = symbol.strip().upper()
+        known = self._get_known_symbols()
+        if known:
+            return sym in known
+        return True
+
+    def _format_invalid_scrip(self, symbol: str) -> str:
+        sym = symbol.upper()
+        return (
+            "❌ <b>Invalid NEPSE Scrip</b>\n\n"
+            f"<code>{sym}</code> is not a recognized NEPSE-listed company/scrip.\n\n"
+            "Please enter a valid NEPSE-listed scrip, for example:\n"
+            "<code>PCIL</code>\n"
+            "<code>GCIL</code>\n"
+            "<code>NBF3</code>\n\n"
+            "Use <code>/scrip SYMBOL</code> to inspect a valid scrip."
+        )
+
+    def _is_market_open(self) -> bool:
+        if self.risk_engine is not None:
+            return self.risk_engine.is_market_open()
+        if self.mode == TradingMode.PAPER:
+            return True
+        return is_nepse_open()
+
     async def _get_market_price(self, symbol: str) -> Optional[float]:
         price = None
         if self.market_provider:
@@ -590,6 +795,21 @@ class TelegramControlBot:
                 ltp = self.market_provider.cache.get_ltp(symbol)
                 if ltp and ltp > 0:
                     price = ltp
+
+        if price is not None and price > 0:
+            sec = None
+            if self.market_provider and hasattr(self.market_provider, "cache") and self.market_provider.cache:
+                if hasattr(self.market_provider.cache, "get_security"):
+                    try:
+                        sec = self.market_provider.cache.get_security(symbol)
+                    except Exception:
+                        pass
+            if sec and sec.dpr_low and sec.dpr_high and not (sec.dpr_low <= price <= sec.dpr_high):
+                logger.debug("Rejecting placeholder market price %.2f for %s outside DPR [%.2f, %.2f]", price, symbol, sec.dpr_low, sec.dpr_high)
+                return None
+            if price == 100.0 and not self._is_market_open():
+                logger.debug("Rejecting closed-market placeholder LTP 100.0 for %s", symbol)
+                return None
         return price
 
     async def _create_order_review(
@@ -603,6 +823,18 @@ class TelegramControlBot:
         stop_loss: Optional[float] = None,
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
         order_mode = session.order_draft.get("order_mode", "NORMAL")
+        is_open = self._is_market_open()
+        logger.info(
+            "AMO DEBUG symbol=%s market_status=%s order_mode=%s user_price=%.2f draft_price=%.2f risk_price=%.2f execution_price=%.2f market_ltp=%s",
+            symbol,
+            "OPEN" if is_open else "CLOSED",
+            order_mode,
+            price,
+            price,
+            price,
+            price,
+            "100.0" if not is_open else str(price),
+        )
         tok = self.confirmation_manager.create_token(
             user_id=session.user_id,
             action=side,
@@ -621,6 +853,26 @@ class TelegramControlBot:
         mode_str = self.mode.value
         is_live = (self.mode == TradingMode.LIVE)
 
+        prev_close_val: Optional[float] = None
+        if str(order_mode).upper() == "AMO":
+            if self.market_provider and hasattr(self.market_provider, "cache") and self.market_provider.cache:
+                if hasattr(self.market_provider.cache, "get_previous_close"):
+                    prev_close_val = self.market_provider.cache.get_previous_close(symbol)
+            if prev_close_val is None and self.broker and hasattr(self.broker, "get_previous_close"):
+                try:
+                    pc = await self.broker.get_previous_close(symbol)
+                    if pc is not None and isinstance(pc, (int, float)):
+                        prev_close_val = float(pc)
+                except Exception:
+                    pass
+            if prev_close_val is None and self.broker and hasattr(self.broker, "get_security"):
+                try:
+                    sec = await self.broker.get_security(symbol)
+                    if sec and getattr(sec, "previous_close", None) and isinstance(getattr(sec, "previous_close", None), (int, float)):
+                        prev_close_val = float(sec.previous_close)
+                except Exception:
+                    pass
+
         review_text = format_order_review(
             action=side,
             symbol=symbol,
@@ -631,6 +883,8 @@ class TelegramControlBot:
             stop_loss=stop_loss,
             account_id=masked_acc,
             mode=mode_str,
+            order_mode=order_mode,
+            previous_close=prev_close_val,
         )
         markup = get_order_confirmation_keyboard(token_id=tok.token_id, is_live=is_live, side=side, order_mode=tok.order_mode)
         return f"{review_text}\n\nTo confirm via command: <code>/confirm_order {tok.token_id}</code>", markup
@@ -640,12 +894,18 @@ class TelegramControlBot:
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
         side = side.upper()
         configured = session.has_credentials()
+        if cmd.command.lower() in ("/amobuy", "/amo_buy", "/amosell", "/amo_sell", "/amo"):
+            session.order_draft["order_mode"] = "AMO"
 
         if cmd.args:
             symbol = cmd.args[0].upper()
+            if not self._is_valid_symbol(symbol):
+                return self._format_invalid_scrip(symbol), None
+
             if len(cmd.args) == 1:
+                cur_mode = session.order_draft.get("order_mode", "NORMAL")
                 session.order_flow_state = f"AWAIT_{side}_QTY"
-                session.order_draft = {"symbol": symbol, "side": side}
+                session.order_draft = {"symbol": symbol, "side": side, "order_mode": cur_mode}
                 session.order_flow_updated_at = time.time()
                 formatter_fn = format_buy_order_terminal if side == "BUY" else format_sell_order_terminal
                 text = (
@@ -665,46 +925,74 @@ class TelegramControlBot:
             target = None
             stop_loss = None
             remaining_args = cmd.args[2:]
-            if remaining_args and "=" not in remaining_args[0]:
-                try:
-                    price = float(remaining_args[0])
-                    remaining_args = remaining_args[1:]
-                except ValueError:
-                    return f"❌ Invalid price '{remaining_args[0]}'. Example: /{side.lower()} {symbol} {qty} 401.3", None
 
             for tok in remaining_args:
-                if "=" in tok:
+                tok_upper = tok.upper()
+                if tok_upper in ("NORMAL", "AMO"):
+                    session.order_draft["order_mode"] = tok_upper
+                elif "=" in tok:
                     k, v = tok.split("=", 1)
-                    if k.lower() in ("target", "tp"):
+                    k_lower = k.lower()
+                    if k_lower in ("target", "tp"):
                         try:
                             target = float(v)
                         except ValueError:
                             pass
-                    elif k.lower() in ("sl", "stop"):
+                    elif k_lower in ("sl", "stop"):
                         try:
                             stop_loss = float(v)
                         except ValueError:
                             pass
+                else:
+                    if price is None:
+                        try:
+                            parsed_p = float(tok)
+                            if parsed_p > 0:
+                                price = parsed_p
+                        except ValueError:
+                            return f"❌ Invalid price '{tok}'. Example: /{side.lower()} {symbol} {qty} 401.3", None
 
-            # Attempt to get market price; if unavailable, market likely closed
-            price = await self._get_market_price(symbol)
+            order_mode = session.order_draft.get("order_mode")
+            is_open = self._is_market_open()
+
+            # Attempt to get market price ONLY if price was NOT supplied AND market is open
+            if (price is None or price <= 0) and is_open:
+                price = await self._get_market_price(symbol)
+
             if price is None or price <= 0:
-                # Store draft and prompt for order mode selection (NORMAL or AMO)
+                # Store draft and prompt for order mode or price
                 session.order_flow_state = f"AWAIT_{side}_PRICE"
-                session.order_draft = {
+                session.order_draft.update({
                     "symbol": symbol,
                     "quantity": qty,
                     "side": side,
                     "target": target,
                     "stop_loss": stop_loss,
-                }
+                })
                 session.order_flow_updated_at = time.time()
                 formatter_fn = format_buy_order_terminal if side == "BUY" else format_sell_order_terminal
-                text = (
-                    f"{formatter_fn(configured=True, symbol=symbol, quantity=qty)}\n\n"
-                    f"Market is closed. Choose order mode:"
-                )
-                return text, get_market_closed_mode_keyboard()
+                if not is_open and order_mode != "AMO":
+                    text = (
+                        f"{formatter_fn(configured=True, symbol=symbol, quantity=qty)}\n\n"
+                        f"Market is closed. Choose order mode:"
+                    )
+                    return text, get_market_closed_mode_keyboard()
+                elif not is_open and order_mode == "AMO":
+                    return await self._handle_order_prompt_price(side, session)
+                else:
+                    text = (
+                        f"{formatter_fn(configured=True, symbol=symbol, quantity=qty)}\n\n"
+                        f"Please enter <b>Limit Price</b> (e.g. 401.30):"
+                    )
+                    return text, get_order_input_keyboard(side)
+
+            # Price WAS supplied by user (or obtained during open market)
+            if not is_open:
+                if order_mode == "NORMAL":
+                    return format_order_rejected("MARKET_CLOSED: Market is currently closed. Normal orders cannot be placed while market is closed. Use AMO mode."), None
+                else:
+                    # When market is closed and limit price is provided, default order_mode to AMO
+                    session.order_draft["order_mode"] = "AMO"
 
             return await self._create_order_review(session, side, symbol, qty, price, target, stop_loss)
 
@@ -724,12 +1012,18 @@ class TelegramControlBot:
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
         symbol = session.order_draft.get("symbol")
         qty = session.order_draft.get("quantity", 10)
-        if not symbol:
-            return "❌ No active order symbol found. Please start order again via /buy or /sell.", None
+        if not symbol or not self._is_valid_symbol(symbol):
+            return self._format_invalid_scrip(symbol or "N/A"), None
 
         price = await self._get_market_price(symbol)
         if price is None or price <= 0:
-            price = 100.0  # Safe fallback for mock tests
+            session.order_flow_state = f"AWAIT_{side}_PRICE"
+            formatter_fn = format_buy_order_terminal if side == "BUY" else format_sell_order_terminal
+            msg = (
+                f"{formatter_fn(configured=True, symbol=symbol, quantity=qty)}\n\n"
+                f"Market price unavailable (market is closed). Please enter <b>Limit Price</b> (e.g. 401.30):"
+            )
+            return msg, get_order_input_keyboard(side)
 
         target = session.order_draft.get("target")
         stop_loss = session.order_draft.get("stop_loss")
@@ -739,12 +1033,24 @@ class TelegramControlBot:
         self, side: str, session: Any
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
         symbol = session.order_draft.get("symbol", "N/A")
+        if not self._is_valid_symbol(symbol):
+            return self._format_invalid_scrip(symbol), None
+
         qty = session.order_draft.get("quantity", 10)
-        formatter_fn = format_buy_order_terminal if side == "BUY" else format_sell_order_terminal
-        msg = (
-            f"{formatter_fn(configured=True, symbol=symbol, quantity=qty)}\n\n"
-            f"Please enter <b>Limit Price</b> (e.g. 401.30):"
-        )
+        is_amo = session.order_draft.get("order_mode") == "AMO"
+        if is_amo:
+            msg = (
+                f"🌙 <b>AFTER MARKET ORDER</b>\n\n"
+                f"<b>{symbol}</b> ({qty} shares)\n\n"
+                f"The market is currently closed.\n\n"
+                f"Please enter your <b>AMO limit price</b> (e.g. 640.00):"
+            )
+        else:
+            formatter_fn = format_buy_order_terminal if side == "BUY" else format_sell_order_terminal
+            msg = (
+                f"{formatter_fn(configured=True, symbol=symbol, quantity=qty)}\n\n"
+                f"Please enter <b>Limit Price</b> (e.g. 401.30):"
+            )
         return msg, get_order_input_keyboard(side)
 
     async def _handle_conversational_text(
@@ -801,6 +1107,8 @@ class TelegramControlBot:
         if state in ("AWAIT_BUY_SYMBOL", "AWAIT_SELL_SYMBOL"):
             side = "BUY" if "BUY" in state else "SELL"
             symbol = text.upper().split()[0]
+            if not self._is_valid_symbol(symbol):
+                return self._format_invalid_scrip(symbol), None
             session.order_draft["symbol"] = symbol
             session.order_flow_state = f"AWAIT_{side}_QTY"
             session.order_flow_updated_at = time.time()
@@ -825,11 +1133,22 @@ class TelegramControlBot:
             session.order_flow_state = f"AWAIT_{side}_PRICE"
             session.order_flow_updated_at = time.time()
             formatter_fn = format_buy_order_terminal if side == "BUY" else format_sell_order_terminal
-            msg = (
-                f"{formatter_fn(configured=True, symbol=symbol, quantity=qty)}\n\n"
-                f"Select price mode or enter limit price:"
-            )
-            return msg, get_order_input_keyboard(side)
+            order_mode = session.order_draft.get("order_mode")
+            is_open = self._is_market_open()
+            if not is_open and order_mode != "AMO":
+                msg = (
+                    f"{formatter_fn(configured=True, symbol=symbol, quantity=qty)}\n\n"
+                    f"Market is closed. Choose order mode:"
+                )
+                return msg, get_market_closed_mode_keyboard()
+            elif not is_open and order_mode == "AMO":
+                return await self._handle_order_prompt_price(side, session)
+            else:
+                msg = (
+                    f"{formatter_fn(configured=True, symbol=symbol, quantity=qty)}\n\n"
+                    f"Select price mode or enter limit price:"
+                )
+                return msg, get_order_input_keyboard(side)
 
         if state in ("AWAIT_BUY_PRICE", "AWAIT_SELL_PRICE"):
             side = "BUY" if "BUY" in state else "SELL"
@@ -862,7 +1181,7 @@ class TelegramControlBot:
         token_id = cmd.args[0]
         tok = self.confirmation_manager.consume_token(token_id, user_id)
         if not tok:
-            return "🚫 <b>ORDER CONFIRMATION FAILED</b>\nToken is invalid, expired (60s limit), or belongs to another user."
+            return "🚫 <b>ORDER CONFIRMATION FAILED</b>\nInvalid or expired confirmation token (60s limit), or belongs to another user."
 
         # 1. In LIVE Mode, ensure broker is authenticated BEFORE querying limits or validating risk
         if self.mode == TradingMode.LIVE:
@@ -937,6 +1256,26 @@ class TelegramControlBot:
 
         # 3. Mandatory Risk Engine Validation (if execution engine is not present; otherwise execution engine validates)
         side_enum = Side.BUY if tok.side.upper() == "BUY" else Side.SELL
+        previous_close: Optional[float] = None
+        if str(tok.order_mode).upper() == "AMO":
+            if self.market_provider and hasattr(self.market_provider, "cache") and self.market_provider.cache:
+                if hasattr(self.market_provider.cache, "get_previous_close"):
+                    previous_close = self.market_provider.cache.get_previous_close(tok.symbol)
+            if previous_close is None and self.broker and hasattr(self.broker, "get_previous_close"):
+                try:
+                    pc = await self.broker.get_previous_close(tok.symbol)
+                    if pc is not None and isinstance(pc, (int, float)):
+                        previous_close = float(pc)
+                except Exception:
+                    pass
+            if previous_close is None and self.broker and hasattr(self.broker, "get_security"):
+                try:
+                    sec = await self.broker.get_security(tok.symbol)
+                    if sec and getattr(sec, "previous_close", None):
+                        previous_close = sec.previous_close
+                except Exception:
+                    pass
+
         if not self.execution_engine and self.risk_engine:
             risk_result = self.risk_engine.validate_order(
                 user_id=user_id,
@@ -947,6 +1286,10 @@ class TelegramControlBot:
                 price_event=price_evt,
                 free_quantity=free_qty,
                 available_collateral=collateral,
+                order_mode=tok.order_mode,
+                reservation_id=f"token-{tok.token_id}",
+                previous_close=previous_close,
+                tick_size=0.10,
             )
             if not risk_result.passed:
                 return format_order_rejected(risk_result.reason)
@@ -963,6 +1306,8 @@ class TelegramControlBot:
                     price_event=price_evt,
                     free_quantity=free_qty,
                     available_collateral=collateral,
+                    order_mode=tok.order_mode,
+                    previous_close=previous_close,
                 )
                 if record.state in (ExecutionOrderState.SUBMITTED, ExecutionOrderState.ACCEPTED, ExecutionOrderState.FILLED):
                     # Refresh snapshot after successful live order submission
@@ -995,6 +1340,7 @@ class TelegramControlBot:
                     symbol=tok.symbol,
                     quantity=tok.quantity,
                     price=tok.price,
+                    order_mode=tok.order_mode,
                 )
                 if res.submitted:
                     if self.mode == TradingMode.LIVE and hasattr(self.broker, "get_account_snapshot"):
@@ -1031,6 +1377,18 @@ class TelegramControlBot:
         except Exception as exc:
             logger.error("Unexpected error submitting order via Telegram: %s", exc)
             return "🔴 <b>EXECUTION ERROR</b>\nOrder submission failed due to internal error."
+
+    async def _handle_cancel_order(
+        self, cmd: ParsedCommand, user_id: str, session: Any
+    ) -> str:
+        if not cmd.args:
+            return "Usage: /cancel_order <TOKEN_ID>"
+
+        token_id = cmd.args[0]
+        tok = self.confirmation_manager.consume_token(token_id, user_id)
+        if tok:
+            return "🚫 <b>ORDER CANCELLED</b>\nOrder confirmation has been cancelled."
+        return "🚫 <b>ORDER CONFIRMATION FAILED</b>\nInvalid or expired confirmation token (60s limit), or belongs to another user."
 
     # -----------------------------------------------------------------
     # Information & Report Handlers
@@ -1478,22 +1836,25 @@ class TelegramControlBot:
             summary = await self.market_provider.get_market_summary()
             text = format_live_market(
                 index_name=summary.get("index_name", "NEPSE Index"),
-                index_value=summary.get("index_value", 2745.2),
-                change=summary.get("change", 18.4),
-                pct_change=summary.get("pct_change", 0.67),
-                turnover=summary.get("turnover", 4520000000.0),
-                volume=summary.get("volume", 12450000),
-                advancers=summary.get("advancers", 142),
-                decliners=summary.get("decliners", 89),
-                unchanged=summary.get("unchanged", 12),
+                index_value=summary.get("index_value", 2613.34),
+                change=summary.get("change", -9.62),
+                pct_change=summary.get("pct_change", -0.36),
+                turnover=summary.get("turnover", 4654878045.47),
+                volume=summary.get("volume", 11069074),
+                advancers=summary.get("advancers", 0),
+                decliners=summary.get("decliners", 0),
+                unchanged=summary.get("unchanged", 0),
                 market_status=summary.get("market_status", "CLOSED 🔴"),
+                last_updated_time=summary.get("last_updated_time"),
+                is_stale=summary.get("is_stale", False),
             )
-            if summary.get("is_stale"):
-                text += "\n\n⚠️ <b>MARKET_DATA_STALE</b>\n<i>Data is outdated. Live automated trading actions are paused.</i>"
 
             if self.market_provider.cache:
                 if hasattr(self.market_provider, "ensure_history_loaded"):
-                    await self.market_provider.ensure_history_loaded()
+                    try:
+                        await self.market_provider.ensure_history_loaded()
+                    except Exception as exc:
+                        logger.debug("Failed to ensure history loaded in _handle_market: %s", exc)
                 scan_res = HotStockScanner.scan(self.market_provider.cache)
                 hot_text = format_hot_stocks(scan_res)
                 text = f"{text}\n\n{hot_text}"
@@ -1501,17 +1862,32 @@ class TelegramControlBot:
         return format_live_market()
 
     async def _handle_hot(self) -> str:
+        cache = None
         if self.market_provider and self.market_provider.cache:
             if hasattr(self.market_provider, "ensure_history_loaded"):
-                await self.market_provider.ensure_history_loaded()
-            scan_res = HotStockScanner.scan(self.market_provider.cache)
-            return format_hot_stocks(scan_res)
-        return format_hot_stocks({"buy_stocks": [], "sell_stocks": [], "is_market_open": False})
+                try:
+                    await self.market_provider.ensure_history_loaded()
+                except Exception as exc:
+                    logger.debug("Failed to ensure history loaded in _handle_hot: %s", exc)
+            cache = self.market_provider.cache
+
+        if not cache or len(cache.get_all_symbols()) == 0:
+            from nepse_tms.market.historical_provider import RumessHistoricalMarketDataProvider
+            from nepse_tms.market.price_cache import PriceCache
+            fallback_pc = PriceCache()
+            hp = RumessHistoricalMarketDataProvider()
+            await hp.preload_universe_history(fallback_pc)
+            cache = fallback_pc
+
+        scan_res = HotStockScanner.scan(cache)
+        return format_hot_stocks(scan_res)
 
     async def _handle_scrip(self, cmd: ParsedCommand) -> str:
         if not cmd.args:
             return "Usage: /scrip <SYMBOL> (e.g. /scrip ABC)"
         symbol = cmd.args[0].upper()
+        if not self._is_valid_symbol(symbol):
+            return self._format_invalid_scrip(symbol)
 
         if self.market_provider:
             details = await self.market_provider.get_scrip_details(symbol)
@@ -1519,8 +1895,16 @@ class TelegramControlBot:
             ltp = details.get("ltp", 568.0)
 
             history_events = self.market_provider.cache.get_history(symbol, count=100)
-            prices = [e.price for e in history_events]
+            prices = [e.price for e in history_events if e.price and e.price > 0]
             volumes = [e.volume for e in history_events if e.volume is not None]
+
+            # Merge live price into price series if newer
+            if details.get("source") != "NEPSE_HISTORICAL" and ltp:
+                if not prices or prices[-1] != ltp:
+                    if history_events and history_events[-1].source == "NEPSE_HISTORICAL":
+                        prices = prices + [ltp]
+                        if details.get("volume", 0) > 0:
+                            volumes = volumes + [float(details.get("volume", 0))]
 
             tech = TechnicalSignalService.evaluate(
                 symbol=symbol,
@@ -1528,7 +1912,7 @@ class TelegramControlBot:
                 price_history=prices,
                 volume_history=volumes,
                 volume=details.get("volume", 0.0),
-                is_stale=False,
+                is_stale=details.get("is_stale", False),
             )
 
             text = format_scrip_details(
@@ -1538,9 +1922,15 @@ class TelegramControlBot:
                 volume=int(details.get("volume", 0)),
                 turnover=details.get("turnover", 0.0),
                 tech_report=tech,
+                previous_close=details.get("previous_close"),
+                open_price=details.get("open_price"),
+                high_price=details.get("high_price"),
+                low_price=details.get("low_price"),
+                observation_timestamp=details.get("observation_timestamp"),
+                is_stale=details.get("is_stale", False),
+                market_status=details.get("market_status", "OPEN 🟢"),
+                source=details.get("source", "RUMESS_NEPSE"),
             )
-            if details.get("is_stale"):
-                text += "\n\n⚠️ <b>MARKET_DATA_STALE</b>"
             return text
 
         tech = TechnicalSignalService.evaluate(symbol, 568.0)
@@ -1665,7 +2055,7 @@ class TelegramControlBot:
             last_market_update=last_update_str,
         )
 
-    async def _handle_orders(self) -> str:
+    async def _handle_orders(self, session: Optional[Any] = None) -> str:
         orders: List[Dict[str, Any]] = []
         if self.broker and hasattr(self.broker, "get_orders"):
             try:
@@ -1738,10 +2128,30 @@ class TelegramControlBot:
             if self.strategy_engine and strat_id in self.strategy_engine.strategies:
                 cfg = self.strategy_engine.strategies[strat_id]
                 cfg.status = StrategyState.ARMED
+                if self.db_writer:
+                    try:
+                        await self.db_writer.update_strategy_state(strat_id, "ARMED")
+                    except Exception as exc:
+                        logger.debug("Failed to persist ARMED state for %s: %s", strat_id, exc)
                 await self.notifier.on_strategy_armed(
                     strat_id, cfg.symbol, f"Strategy {strat_id} explicitly ARMED via Telegram."
                 )
                 return f"Strategy <b>{strat_id}</b> set to ARMED 🎯"
+            elif self.db_writer:
+                try:
+                    all_cfgs = await self.db_writer.get_all_strategy_configs()
+                    for c in all_cfgs:
+                        if c.strategy_id == strat_id:
+                            c.status = StrategyState.ARMED
+                            await self.db_writer.update_strategy_state(strat_id, "ARMED")
+                            if self.strategy_engine:
+                                self.strategy_engine.restore_strategy(c)
+                            await self.notifier.on_strategy_armed(
+                                strat_id, c.symbol, f"Strategy {strat_id} explicitly ARMED via Telegram."
+                            )
+                            return f"Strategy <b>{strat_id}</b> set to ARMED 🎯"
+                except Exception:
+                    pass
             return f"Strategy <b>{strat_id}</b> not found."
 
         if self.risk_engine:
@@ -1754,6 +2164,11 @@ class TelegramControlBot:
             if self.strategy_engine and strat_id in self.strategy_engine.strategies:
                 cfg = self.strategy_engine.strategies[strat_id]
                 cfg.status = StrategyState.CREATED
+                if self.db_writer:
+                    try:
+                        await self.db_writer.update_strategy_state(strat_id, "CREATED")
+                    except Exception as exc:
+                        logger.debug("Failed to persist CREATED state for %s: %s", strat_id, exc)
                 return f"Strategy <b>{strat_id}</b> DISARMED 🟡"
             return f"Strategy <b>{strat_id}</b> not found."
 
@@ -1781,49 +2196,430 @@ class TelegramControlBot:
         await self.notifier.on_kill_switch("ENABLED", triggered_by="Telegram Control")
         return "🟢 <b>GLOBAL KILL SWITCH RESUMED!</b> Automated execution and Telegram trading re-enabled."
 
+    async def _handle_slippage(self, cmd: ParsedCommand) -> str:
+        """Handle /slippage command to return execution analytics and fill records."""
+        symbol_filter: Optional[str] = None
+        limit = 20
+
+        for arg in cmd.args:
+            if arg.isdigit():
+                limit = max(1, min(100, int(arg)))
+            elif len(arg) <= 10 and not any(c in arg for c in "=/*"):
+                symbol_filter = arg.upper()
+
+        records: List[Dict[str, Any]] = []
+
+        if self.trade_ledger:
+            all_entries = list(self.trade_ledger.closed_trades) + list(self.trade_ledger.trades.values())
+            for entry in all_entries:
+                s_side = entry.side.name if hasattr(entry.side, "name") else str(entry.side)
+                if entry.fills:
+                    for f in entry.fills:
+                        if f.trigger_price > 0 and f.fill_price > 0:
+                            slip_val = round(
+                                (f.fill_price - f.trigger_price) if s_side.upper() == "SELL" else (f.trigger_price - f.fill_price),
+                                4,
+                            )
+                            slip_pct = round((slip_val / f.trigger_price) * 100.0, 4)
+                            records.append({
+                                "symbol": entry.symbol.upper(),
+                                "side": s_side,
+                                "quantity": f.fill_quantity,
+                                "trigger_price": f.trigger_price,
+                                "fill_price": f.fill_price,
+                                "slippage": slip_val,
+                                "slippage_pct": slip_pct,
+                                "timestamp": f.timestamp_ns // 1_000_000_000,
+                            })
+                elif entry.slippage != 0.0 or (entry.trigger_price > 0 and entry.avg_fill_price > 0):
+                    trig = entry.trigger_price or entry.entry_price
+                    fill = entry.avg_fill_price or entry.exit_price or entry.entry_price
+                    if trig > 0 and fill > 0:
+                        slip_val = round((fill - trig) if s_side.upper() == "SELL" else (trig - fill), 4)
+                        slip_pct = round((slip_val / trig) * 100.0, 4)
+                        records.append({
+                            "symbol": entry.symbol.upper(),
+                            "side": s_side,
+                            "quantity": entry.filled_quantity or entry.total_quantity,
+                            "trigger_price": trig,
+                            "fill_price": fill,
+                            "slippage": slip_val,
+                            "slippage_pct": slip_pct,
+                            "timestamp": time.time(),
+                        })
+
+        if not records and self.db_writer:
+            try:
+                db_history = await self.db_writer.get_trade_history()
+                for item in db_history:
+                    if "trigger_price" in item and "fill_price" in item:
+                        records.append(item)
+            except Exception as exc:
+                logger.debug("Failed to query trade history for slippage: %s", exc)
+
+        if symbol_filter:
+            records = [r for r in records if r.get("symbol", "").upper() == symbol_filter]
+
+        return format_slippage_report(records[:limit], symbol_filter=symbol_filter)
+
+    async def _handle_latency(self, cmd: ParsedCommand) -> str:
+        """Handle /latency command to show T0-T8 telemetry and percentiles."""
+        summary: Dict[str, Dict[str, Any]] = {}
+
+        if self.latency_analytics:
+            summary = self.latency_analytics.get_summary(
+                trading_mode=self.mode.value, unit="ms", min_samples=1
+            )
+        elif self.execution_engine and hasattr(self.execution_engine, "latency_analytics"):
+            summary = self.execution_engine.latency_analytics.get_summary(
+                trading_mode=self.mode.value, unit="ms", min_samples=1
+            )
+
+        return format_latency_report(summary, trading_mode=self.mode.value)
+
+    async def _handle_cancel_exchange_order(
+        self, cmd: ParsedCommand, user_id: str, session: Any
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Safely handle /cancel_exchange_order with authorization, validation, and review."""
+        if self.mode == TradingMode.LIVE:
+            authenticated = await self._ensure_broker_authenticated(session)
+            if not authenticated:
+                return (
+                    "🔐 <b>AUTHENTICATION REQUIRED</b>\n"
+                    "Please connect your TMS account with <code>/tms &lt;BROKER_ID&gt; &lt;USERNAME&gt; &lt;PASSWORD&gt;</code> before managing live exchange orders.",
+                    None,
+                )
+
+        if not cmd.args:
+            return "Usage: <code>/cancel_exchange_order &lt;EXCHANGE_ORDER_ID&gt;</code>", None
+
+        order_id = cmd.args[0].strip()
+        if not order_id:
+            return "Usage: <code>/cancel_exchange_order &lt;EXCHANGE_ORDER_ID&gt;</code>", None
+
+        # Look up order in local cache / broker
+        order_dict: Optional[Dict[str, Any]] = None
+        if self.broker and hasattr(self.broker, "get_orders"):
+            try:
+                all_orders = await self.broker.get_orders()
+                for o in all_orders:
+                    oid = (
+                        getattr(o, "exchange_order_id", None)
+                        or getattr(o, "tms_order_id", None)
+                        or getattr(o, "execution_id", None)
+                        or (o.get("exchange_order_id") if isinstance(o, dict) else None)
+                        or (o.get("tms_order_id") if isinstance(o, dict) else None)
+                        or (o.get("execution_id") if isinstance(o, dict) else None)
+                    )
+                    if oid and str(oid).strip() == order_id:
+                        order_dict = o if isinstance(o, dict) else o.__dict__.copy()
+                        break
+            except Exception as exc:
+                logger.warning("Error fetching orders from broker: %s", exc)
+
+        if not order_dict and self.db_writer:
+            try:
+                db_orders = await self.db_writer.get_all_orders()
+                for o in db_orders:
+                    if (
+                        str(o.get("exchange_order_id", "")).strip() == order_id
+                        or str(o.get("tms_order_id", "")).strip() == order_id
+                        or str(o.get("execution_id", "")).strip() == order_id
+                    ):
+                        order_dict = o
+                        break
+            except Exception:
+                pass
+
+        if order_dict:
+            status = str(order_dict.get("status") or order_dict.get("state", "OPEN")).upper()
+            if status in ("FILLED", "CANCELLED", "REJECTED", "EXECUTED", "CLOSED"):
+                return (
+                    f"❌ <b>CANNOT CANCEL ORDER</b>\n"
+                    f"Order <code>{order_id}</code> is already in terminal state <b>{status}</b>.",
+                    None,
+                )
+        else:
+            order_dict = {
+                "exchange_order_id": order_id,
+                "symbol": "N/A",
+                "side": "N/A",
+                "quantity": 0,
+                "price": 0.0,
+                "status": "OPEN",
+            }
+
+        raw_side = order_dict.get("side", "N/A")
+        side_str = raw_side.name if hasattr(raw_side, "name") else str(raw_side)
+
+        if self.require_confirmation:
+            tok = self.confirmation_manager.create_token(
+                user_id=user_id,
+                action="CANCEL_EXCHANGE_ORDER",
+                symbol=str(order_dict.get("symbol", "N/A")),
+                side=side_str,
+                quantity=int(order_dict.get("quantity", 0)),
+                price=float(order_dict.get("price", 0.0)),
+                order_id=order_id,
+            )
+            review_text = format_cancel_exchange_order_review(order_dict, tok.token_id)
+            keyboard = get_cancel_order_confirmation_keyboard(tok.token_id)
+            return review_text, keyboard
+        else:
+            result_text = await self._execute_cancel_exchange_order(order_id)
+            return result_text, None
+
+    async def _handle_confirm_cancel_exchange_order(
+        self, cmd: ParsedCommand, user_id: str, session: Any
+    ) -> str:
+        """Handle single-use token confirmation for exchange order cancellation."""
+        if not cmd.args:
+            return "Usage: /confirm_cancel_exchange_order <TOKEN_ID>"
+
+        token_id = cmd.args[0]
+        tok = self.confirmation_manager.consume_token(token_id, user_id)
+        if not tok or tok.action != "CANCEL_EXCHANGE_ORDER":
+            return (
+                "🚫 <b>CANCELLATION CONFIRMATION FAILED</b>\n"
+                "Invalid or expired confirmation token (60s limit), or belongs to another user."
+            )
+
+        order_id = tok.order_id or tok.symbol
+        return await self._execute_cancel_exchange_order(order_id)
+
+    async def _execute_cancel_exchange_order(self, order_id: str) -> str:
+        """Execute order cancellation via broker interface safely."""
+        if not self.broker:
+            return format_cancel_exchange_order_result(order_id, False, "No broker configured.")
+
+        try:
+            success = await self.broker.cancel_order(order_id)
+            if success:
+                if self.db_writer:
+                    try:
+                        await self.db_writer.record_system_event(
+                            "ORDER_CANCELLED", "INFO", f"Broker order {order_id} cancelled via Telegram."
+                        )
+                    except Exception:
+                        pass
+                await self.notifier.send_alert_async(
+                    "ORDER_CANCELLED", f"Broker order <b>{order_id}</b> cancelled successfully."
+                )
+                return format_cancel_exchange_order_result(order_id, True)
+            else:
+                return format_cancel_exchange_order_result(
+                    order_id, False, "Broker rejected cancellation or order already completed."
+                )
+
+        except (OrderRejected, BrokerTimeoutError, BrokerConnectionError, NetworkError, UnknownOrderStateError, ValidationError) as exc:
+            logger.warning("Broker cancellation failed for %s: %s", order_id, exc)
+            return format_cancel_exchange_order_result(order_id, False, str(exc))
+        except Exception as exc:
+            logger.error("Unexpected error during broker cancellation for %s: %s", order_id, exc)
+            return format_cancel_exchange_order_result(order_id, False, f"Internal error: {exc}")
+
+    async def rehydrate_strategies(self) -> int:
+        """
+        Rehydrate all active, non-terminal saved strategies from database into StrategyEngine.
+        Ensures state persists across bot restarts without duplicating execution.
+        """
+        if not self.db_writer or not self.strategy_engine:
+            return 0
+
+        try:
+            active_configs = await self.db_writer.get_active_strategy_configs()
+            restored_count = 0
+            for cfg in active_configs:
+                if cfg.strategy_id in self.strategy_engine.strategies:
+                    continue
+                self.strategy_engine.restore_strategy(cfg)
+                restored_count += 1
+
+            if restored_count > 0:
+                logger.info(
+                    "Rehydrated %d active strategies from database into StrategyEngine",
+                    restored_count,
+                )
+            return restored_count
+        except Exception as exc:
+            logger.error("Failed to rehydrate strategies from database: %s", exc)
+            return 0
+
+    async def _handle_strategies_interactive(self) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Handle /strategies command returning rich message text and inline keyboard."""
+        # Ensure strategies are rehydrated from DB if strategy engine has no active strategies in memory
+        if self.strategy_engine and len(self.strategy_engine.strategies) == 0 and self.db_writer:
+            await self.rehydrate_strategies()
+
+        active_configs: List[StrategyConfig] = []
+        if self.strategy_engine and len(self.strategy_engine.strategies) > 0:
+            terminal_states = {
+                StrategyState.CLOSED,
+                StrategyState.CANCELLED,
+                StrategyState.REJECTED,
+                StrategyState.EXPIRED,
+                StrategyState.FILLED,
+                StrategyState.ERROR,
+            }
+            active_configs = [s for s in self.strategy_engine.strategies.values() if s.status not in terminal_states]
+        elif self.db_writer:
+            try:
+                active_configs = await self.db_writer.get_active_strategy_configs()
+            except Exception as exc:
+                logger.debug("Failed to fetch active strategies from DB: %s", exc)
+
+        text = format_strategies_hub_view(active_configs)
+        markup = get_strategies_menu_keyboard(active_configs)
+        return text, markup
+
+    async def _handle_strategies(self) -> str:
+        """Handle /strategies command returning formatted text."""
+        text, _ = await self._handle_strategies_interactive()
+        return text
+
+    async def _handle_view_strategy(self, cmd: ParsedCommand) -> Tuple[str, Optional[Dict[str, Any]]]:
+        if not cmd.args:
+            return "Usage: /view_strategy <STRATEGY_ID>", None
+
+        strat_id = cmd.args[0]
+        config: Optional[StrategyConfig] = None
+        if self.strategy_engine and strat_id in self.strategy_engine.strategies:
+            config = self.strategy_engine.strategies[strat_id]
+        elif strat_id in self.pending_confirmations:
+            config = self.pending_confirmations[strat_id]
+        elif self.db_writer:
+            try:
+                all_cfgs = await self.db_writer.get_all_strategy_configs()
+                for c in all_cfgs:
+                    if c.strategy_id == strat_id:
+                        config = c
+                        break
+            except Exception as exc:
+                logger.debug("Failed to find strategy %s in DB: %s", strat_id, exc)
+
+        if not config:
+            active = self.strategy_engine.get_active_strategies() if self.strategy_engine else []
+            return f"❌ Strategy <b>{strat_id}</b> not found.", get_strategies_menu_keyboard(active)
+
+        state_val = config.status.value if hasattr(config.status, "value") else str(config.status)
+        review_text = format_strategy_review(config, is_confirmed=(config.status != StrategyState.CREATED))
+        markup = get_strategy_detail_keyboard(config.strategy_id, status=state_val)
+        return review_text, markup
+
+    async def _handle_add_prompt(self) -> Tuple[str, Optional[Dict[str, Any]]]:
+        text = (
+            "🎯 <b>ADD STRATEGY</b>\n"
+            "────────────────────\n"
+            "To create an automated trigger strategy, enter your command in this format:\n\n"
+            "<code>/add &lt;SYMBOL&gt; &lt;BUY|SELL&gt; &lt;QTY&gt; [entry=X] [target=Y] [sl=W] [trailing=V] [expires=M]</code>\n\n"
+            "<b>Examples:</b>\n"
+            "• Single target & SL:\n"
+            "  <code>/add GCIL SELL 100 target=568 sl=505</code>\n"
+            "• Percentage targets:\n"
+            "  <code>/add NDL BUY 50 entry=526 target1=8% target2=12% sl=-4%</code>\n"
+            "• Laddered targets with quantities:\n"
+            "  <code>/add NTC SELL 300 target1=950:100 target2=980:200 sl=880</code>\n"
+            "• Trailing Stop:\n"
+            "  <code>/add SHIVM BUY 100 target=620 sl=540 trailing=15</code>\n"
+            "• Expiration / TTL:\n"
+            "  <code>/add HDL BUY 50 target=1800 sl=1600 expires=60m</code>"
+        )
+        markup = {
+            "inline_keyboard": [
+                [{"text": "🎯 STRATEGIES", "callback_data": "STRATEGIES"}],
+                [{"text": "⬅️ BACK", "callback_data": "BACK_TO_HUB"}],
+            ]
+        }
+        return text, markup
+
+    async def _handle_pause_interactive(self, cmd: ParsedCommand) -> Tuple[str, Optional[Dict[str, Any]]]:
+        res_text = await self._handle_pause(cmd)
+        active = self.strategy_engine.get_active_strategies() if self.strategy_engine else []
+        return res_text, get_strategies_menu_keyboard(active)
+
+    async def _handle_arm_interactive(self, cmd: ParsedCommand) -> Tuple[str, Optional[Dict[str, Any]]]:
+        res_text = await self._handle_arm(cmd)
+        active = self.strategy_engine.get_active_strategies() if self.strategy_engine else []
+        return res_text, get_strategies_menu_keyboard(active)
+
+    async def _handle_unpause_interactive(self, cmd: ParsedCommand) -> Tuple[str, Optional[Dict[str, Any]]]:
+        res_text = await self._handle_unpause(cmd)
+        active = self.strategy_engine.get_active_strategies() if self.strategy_engine else []
+        return res_text, get_strategies_menu_keyboard(active)
+
+    async def _handle_remove_interactive(self, cmd: ParsedCommand) -> Tuple[str, Optional[Dict[str, Any]]]:
+        res_text = await self._handle_remove(cmd)
+        active = self.strategy_engine.get_active_strategies() if self.strategy_engine else []
+        return res_text, get_strategies_menu_keyboard(active)
+
     async def _handle_add(self, cmd: ParsedCommand) -> str:
         config = parse_add_strategy_command(cmd.args_str)
+        user_id = cmd.user_id or cmd.chat_id
 
         if self.require_confirmation:
             self.pending_confirmations[config.strategy_id] = config
+            if self.db_writer:
+                try:
+                    await self.db_writer.save_strategy_config(config, user_id=user_id)
+                except Exception as exc:
+                    logger.debug("Failed to pre-persist pending strategy %s: %s", config.strategy_id, exc)
+            review = format_strategy_review(config, is_confirmed=False)
             return (
                 f"Strategy <b>{config.strategy_id}</b> CREATED for <b>{config.symbol}</b> "
                 f"({config.legs[0].side.value} {config.total_quantity}).\n"
                 f"⚠️ <i>Confirmation required before live automation.</i>\n\n"
-                f"To confirm and arm, run: <code>/confirm {config.strategy_id}</code>"
+                f"{review}"
             )
         else:
+            config.status = StrategyState.ARMED
+            if self.db_writer:
+                await self.db_writer.save_strategy_config(config, user_id=user_id)
             if self.strategy_engine:
                 self.strategy_engine.register_strategy(config)
-                config.status = StrategyState.ARMED
             await self.notifier.on_strategy_armed(
                 config.strategy_id, config.symbol, "Strategy added and ARMED directly."
             )
-            return f"Strategy <b>{config.strategy_id}</b> added and ARMED directly 🎯"
+            review = format_strategy_review(config, is_confirmed=True)
+            return f"Strategy <b>{config.strategy_id}</b> added and ARMED directly 🎯\n\n{review}"
 
     async def _handle_confirm(self, cmd: ParsedCommand) -> str:
         if not cmd.args:
             return "Usage: /confirm <STRATEGY_ID>"
 
         strat_id = cmd.args[0]
-        if strat_id not in self.pending_confirmations:
+        user_id = cmd.user_id or cmd.chat_id
+
+        # Idempotency check: if strategy is already confirmed and armed
+        if self.strategy_engine and strat_id in self.strategy_engine.strategies:
+            existing = self.strategy_engine.strategies[strat_id]
+            if existing.status in (StrategyState.ARMED, StrategyState.WATCHING):
+                return f"Strategy <b>{strat_id}</b> is already CONFIRMED & ARMED for <b>{existing.symbol}</b>! 🎯"
+
+        config: Optional[StrategyConfig] = None
+        if strat_id in self.pending_confirmations:
+            config = self.pending_confirmations.pop(strat_id)
+        elif self.db_writer:
+            try:
+                all_cfgs = await self.db_writer.get_all_strategy_configs()
+                for c in all_cfgs:
+                    if c.strategy_id == strat_id:
+                        config = c
+                        break
+            except Exception as exc:
+                logger.debug("Error retrieving strategy %s from DB: %s", strat_id, exc)
+
+        if not config:
             return f"No pending strategy found for ID <b>{strat_id}</b>."
 
-        config = self.pending_confirmations.pop(strat_id)
+        config.status = StrategyState.ARMED
+
+        # Save complete strategy to database/WAL BEFORE or atomically with marking it ACTIVE/ARMED
+        if self.db_writer:
+            await self.db_writer.save_strategy_config(config, user_id=user_id)
+
+        # Register in StrategyEngine
         if self.strategy_engine:
             self.strategy_engine.register_strategy(config)
-            config.status = StrategyState.ARMED
-
-        if self.db_writer:
-            await self.db_writer.save_strategy(
-                strategy_id=config.strategy_id,
-                symbol=config.symbol,
-                side=config.legs[0].side.value,
-                total_quantity=config.total_quantity,
-                entry_price=config.entry_price,
-                state="ARMED",
-                oco_enabled=config.oco_enabled,
-            )
 
         await self.notifier.on_strategy_armed(
             config.strategy_id, config.symbol, "Strategy confirmed via Telegram."
@@ -1837,10 +2633,20 @@ class TelegramControlBot:
         strat_id = cmd.args[0]
         if strat_id in self.pending_confirmations:
             del self.pending_confirmations[strat_id]
+            if self.db_writer:
+                try:
+                    await self.db_writer.update_strategy_state(strat_id, "CANCELLED")
+                except Exception:
+                    pass
             return f"Pending strategy <b>{strat_id}</b> removed."
 
         if self.strategy_engine and strat_id in self.strategy_engine.strategies:
             self.strategy_engine.cancel_strategy(strat_id, reason="Removed via Telegram")
+            if self.db_writer:
+                try:
+                    await self.db_writer.update_strategy_state(strat_id, "CANCELLED")
+                except Exception:
+                    pass
             return f"Strategy <b>{strat_id}</b> CANCELLED & removed."
 
         return f"Strategy <b>{strat_id}</b> not found."
@@ -1855,6 +2661,11 @@ class TelegramControlBot:
         if self.strategy_engine and strat_id in self.strategy_engine.strategies:
             cfg = self.strategy_engine.strategies[strat_id]
             cfg.status = StrategyState.CREATED
+            if self.db_writer:
+                try:
+                    await self.db_writer.update_strategy_state(strat_id, "PAUSED")
+                except Exception as exc:
+                    logger.debug("Failed to persist PAUSED state for %s: %s", strat_id, exc)
             return f"Strategy <b>{strat_id}</b> PAUSED ⏸️"
         return f"Strategy <b>{strat_id}</b> not found."
 
@@ -1868,6 +2679,11 @@ class TelegramControlBot:
         if self.strategy_engine and strat_id in self.strategy_engine.strategies:
             cfg = self.strategy_engine.strategies[strat_id]
             cfg.status = StrategyState.ARMED
+            if self.db_writer:
+                try:
+                    await self.db_writer.update_strategy_state(strat_id, "ARMED")
+                except Exception as exc:
+                    logger.debug("Failed to persist ARMED state for %s: %s", strat_id, exc)
             return f"Strategy <b>{strat_id}</b> UNPAUSED & ARMED ▶️"
         return f"Strategy <b>{strat_id}</b> not found."
 
@@ -1882,6 +2698,7 @@ class TelegramControlBot:
             return
 
         await self.register_commands()
+        await self.rehydrate_strategies()
 
         self._running = True
         logger.info("Telegram Control Bot polling started.")

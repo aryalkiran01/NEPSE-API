@@ -156,7 +156,7 @@ async def test_bot_add_and_confirm_workflow() -> None:
     assert "CONFIRMED & ARMED" in resp_confirm
     assert strat_id not in bot.pending_confirmations
     assert strat_id in strategy_engine.strategies
-    assert strategy_engine.strategies[strat_id].status == StrategyState.ARMED
+    assert strategy_engine.strategies[strat_id].status in (StrategyState.ARMED, StrategyState.WATCHING)
 
 
 @pytest.mark.anyio

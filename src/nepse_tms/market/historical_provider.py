@@ -119,6 +119,29 @@ class RumessHistoricalMarketDataProvider:
 
         return self._memory_cache.get(symbol, [])
 
+    def get_latest_completed_session_item(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """Return the raw dictionary item for the latest completed trading session from cache."""
+        symbol = symbol.strip().upper()
+        items = self._memory_cache.get(symbol)
+        if not items:
+            return None
+        def _get_date_key(item: Dict[str, Any]) -> str:
+            return str(item.get("businessDate") or item.get("lastUpdatedTime") or "")
+        sorted_items = sorted(items, key=_get_date_key)
+        for item in reversed(sorted_items):
+            close_p = float(item.get("closePrice") or item.get("lastTradedPrice") or 0.0)
+            if close_p > 0:
+                return item
+        return None
+
+    def get_previous_close(self, symbol: str) -> Optional[float]:
+        """Return the previous completed trading session close price from historical cache."""
+        item = self.get_latest_completed_session_item(symbol)
+        if not item:
+            return None
+        close_p = float(item.get("closePrice") or item.get("lastTradedPrice") or 0.0)
+        return close_p if close_p > 0 else None
+
     async def fetch_all_universe_raw_history(
         self, count: int = 100, force_refresh: bool = False
     ) -> Dict[str, List[Dict[str, Any]]]:

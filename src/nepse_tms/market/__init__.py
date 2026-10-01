@@ -9,6 +9,7 @@ from nepse_tms.market.replay_provider import ReplayMarketDataProvider
 from nepse_tms.market.rumess_provider import RumessMarketDataProvider
 from nepse_tms.market.session import get_nepse_market_status, is_nepse_open
 from nepse_tms.market.tms_provider import TmsMarketDataProvider
+from nepse_tms.market.validation import is_valid_market_price
 
 __all__ = [
     "MarketDataProvider",
@@ -19,5 +20,6 @@ __all__ = [
     "TmsMarketDataProvider",
     "get_nepse_market_status",
     "is_nepse_open",
+    "is_valid_market_price",
 ]
 

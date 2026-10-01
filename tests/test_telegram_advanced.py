@@ -157,25 +157,25 @@ async def test_telegram_market_top_turnover_signals_scrip() -> None:
     resp_to = await bot.process_command(cmd_to)
     assert "TOP TURNOVER SECURITIES" in resp_to
 
-    cmd_scrip = parse_telegram_message("/scrip ABC", chat_id="100")
+    cmd_scrip = parse_telegram_message("/scrip PCIL", chat_id="100")
     resp_scrip = await bot.process_command(cmd_scrip)
-    assert "SCRIP OVERVIEW: ABC" in resp_scrip
+    assert "SCRIP OVERVIEW: PCIL" in resp_scrip
 
-    cmd_sig = parse_telegram_message("/signals ABC", chat_id="100")
+    cmd_sig = parse_telegram_message("/signals PCIL", chat_id="100")
     resp_sig = await bot.process_command(cmd_sig)
-    assert "TECHNICAL SIGNAL: ABC" in resp_sig
+    assert "TECHNICAL SIGNAL: PCIL" in resp_sig
 
 
 @pytest.mark.anyio
 async def test_telegram_buy_sell_flow_with_review_and_confirmation() -> None:
     broker = PaperBroker()
-    broker._holdings["ABC"] = Holding(symbol="ABC", total_quantity=200.0, free_quantity=200.0)
+    broker._holdings["PCIL"] = Holding(symbol="PCIL", total_quantity=200.0, free_quantity=200.0)
     risk_engine = RiskEngine()
 
     bot = TelegramControlBot(broker=broker, risk_engine=risk_engine)
 
     # 1. Initiate Buy Review
-    cmd_buy = parse_telegram_message("/buy ABC 100 568 target=610 sl=545", chat_id="100", user_id="user_1")
+    cmd_buy = parse_telegram_message("/buy PCIL 100 568 target=610 sl=545", chat_id="100", user_id="user_1")
     resp_buy = await bot.process_command(cmd_buy)
     assert "REVIEW ORDER" in resp_buy
     assert "BUY" in resp_buy
@@ -199,7 +199,7 @@ async def test_telegram_order_blocked_when_tms_unhealthy() -> None:
     bot = TelegramControlBot(risk_engine=risk_engine)
 
     # Initiate Buy Review
-    cmd_buy = parse_telegram_message("/buy ABC 100 568", chat_id="100", user_id="user_1")
+    cmd_buy = parse_telegram_message("/buy PCIL 100 568", chat_id="100", user_id="user_1")
     resp_buy = await bot.process_command(cmd_buy)
     token_id = resp_buy.split("<code>/confirm_order ")[1].split("</code>")[0]
 

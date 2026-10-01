@@ -19,7 +19,7 @@ from nepse_tms.errors import (
 from nepse_tms.execution.enums import ExecutionOrderState
 from nepse_tms.execution.models import ExecutionRecord, HotPathMetrics
 from nepse_tms.market.events import PriceEvent
-from nepse_tms.models import AccountSnapshot
+from nepse_tms.models import AccountSnapshot, Side
 from nepse_tms.risk import RiskEngine
 from nepse_tms.strategy import StrategyEngine
 from nepse_tms.strategy.models import ExecutionIntent
@@ -196,6 +196,7 @@ class HotPathExecutionEngine:
         free_quantity: Optional[float] = None,
         available_collateral: Optional[float] = None,
         order_mode: str = "NORMAL",
+        previous_close: Optional[float] = None,
     ) -> ExecutionRecord:
         """
         Execute a manual order (e.g. from Telegram) through the exact same Risk Engine -> Broker pipeline.
@@ -235,6 +236,16 @@ class HotPathExecutionEngine:
                             board_lot = sec.board_lot
                         if sec.max_quantity:
                             max_allowed_qty = sec.max_quantity
+                        if previous_close is None and getattr(sec, "previous_close", None) is not None:
+                            previous_close = sec.previous_close
+
+                if previous_close is None and hasattr(self.broker, "get_previous_close"):
+                    try:
+                        pc = await self.broker.get_previous_close(symbol)
+                        if pc is not None and isinstance(pc, (int, float)):
+                            previous_close = float(pc)
+                    except Exception:
+                        pass
 
                 snap = None
                 if hasattr(self.broker, "get_account_snapshot"):
@@ -242,25 +253,30 @@ class HotPathExecutionEngine:
                     if isinstance(s, AccountSnapshot):
                         snap = s
 
-                if side == Side.BUY and available_collateral is None:
+                if side == Side.BUY:
                     if snap is not None:
                         available_collateral = snap.available_collateral
-                    elif hasattr(self.broker, "get_account"):
+                    elif available_collateral is None and hasattr(self.broker, "get_account"):
                         acc = await self.broker.get_account()
                         if acc is not None and not isinstance(acc, tuple):
                             if getattr(acc, "available_collateral", None) is not None and isinstance(getattr(acc, "available_collateral", None), (int, float)):
                                 available_collateral = float(acc.available_collateral)
                             elif getattr(acc, "collateral", None) is not None and isinstance(getattr(acc, "collateral", None), (int, float)):
                                 available_collateral = float(acc.collateral)
-                elif side == Side.SELL and free_quantity is None:
-                    if snap is not None:
-                        free_quantity = snap.get_free_quantity(symbol)
-                    elif hasattr(self.broker, "get_free_quantity"):
-                        fq = await self.broker.get_free_quantity(symbol)
-                        if fq is not None and isinstance(fq, (int, float)):
-                            free_quantity = float(fq)
+                elif side == Side.SELL:
+                    if free_quantity is None:
+                        if snap is not None:
+                            free_quantity = snap.get_free_quantity(symbol)
+                        elif hasattr(self.broker, "get_free_quantity"):
+                            fq = await self.broker.get_free_quantity(symbol)
+                            if fq is not None and isinstance(fq, (int, float)):
+                                free_quantity = float(fq)
             except Exception as exc:
                 logger.debug("Failed to auto-refresh broker metadata in execution engine: %s", exc)
+
+        if previous_close is None and price_event:
+            if price_event.close_price is not None and price_event.close_price > 0:
+                previous_close = price_event.close_price
 
         # 1. Risk Engine Validation
         risk_res = self.risk_engine.validate_order(
@@ -278,6 +294,8 @@ class HotPathExecutionEngine:
             dpr_low=dpr_low,
             dpr_high=dpr_high,
             tick_size=tick_size,
+            reservation_id=exec_id,
+            previous_close=previous_close,
         )
 
         t_risk_done = time.perf_counter_ns()
@@ -294,61 +312,75 @@ class HotPathExecutionEngine:
         # 2. Broker Order Submission
         t_req_start = time.perf_counter_ns()
         try:
-            order_res = await self.broker.place_order(
-                side=side,
-                symbol=symbol,
-                quantity=quantity,
-                price=price,
-                order_mode=order_mode,
-            )
-            t_resp_done = time.perf_counter_ns()
+            try:
+                if str(order_mode).upper() == "AMO" and hasattr(self.broker, "after_market_order"):
+                    order_res = await self.broker.after_market_order(
+                        side=side,
+                        symbol=symbol,
+                        quantity=quantity,
+                        price=price,
+                    )
+                else:
+                    order_res = await self.broker.place_order(
+                        side=side,
+                        symbol=symbol,
+                        quantity=quantity,
+                        price=price,
+                        order_mode=order_mode,
+                    )
+                t_resp_done = time.perf_counter_ns()
 
-            metrics = HotPathMetrics(
-                trigger_timestamp_ns=t_trigger,
-                risk_completion_timestamp_ns=t_risk_done,
-                request_timestamp_ns=t_req_start,
-                response_timestamp_ns=t_resp_done,
-            )
-            record.metrics = metrics
-            record.broker_response = getattr(order_res, "__dict__", {"submitted": getattr(order_res, "submitted", False)})
+                metrics = HotPathMetrics(
+                    trigger_timestamp_ns=t_trigger,
+                    risk_completion_timestamp_ns=t_risk_done,
+                    request_timestamp_ns=t_req_start,
+                    response_timestamp_ns=t_resp_done,
+                )
+                record.metrics = metrics
+                record.broker_response = getattr(order_res, "__dict__", {"submitted": getattr(order_res, "submitted", False)})
 
-            if order_res.submitted:
-                record.state = ExecutionOrderState.SUBMITTED
-                record.exchange_order_id = order_res.exchange_order_id
-                record.message = order_res.message or "Order submitted to broker"
-                self.risk_engine.record_trade_execution(record.execution_id)
-                self.risk_engine.circuit_breaker.record_success()
-            else:
-                record.state = ExecutionOrderState.REJECTED
-                record.message = order_res.message or "Broker refused submission"
+                if order_res.submitted:
+                    record.state = ExecutionOrderState.SUBMITTED
+                    record.exchange_order_id = order_res.exchange_order_id
+                    record.message = order_res.message or "Order submitted to broker"
+                    self.risk_engine.record_trade_execution(record.execution_id)
+                    self.risk_engine.circuit_breaker.record_success()
+                else:
+                    record.state = ExecutionOrderState.REJECTED
+                    record.message = order_res.message or "Broker refused submission"
+                    self.circuit_breaker_record_failure()
+
+            except UnknownOrderStateError as exc:
+                t_resp_done = time.perf_counter_ns()
+                metrics = HotPathMetrics(
+                    trigger_timestamp_ns=t_trigger,
+                    risk_completion_timestamp_ns=t_risk_done,
+                    request_timestamp_ns=t_req_start,
+                    response_timestamp_ns=t_resp_done,
+                )
+                record.metrics = metrics
+                record.state = ExecutionOrderState.UNKNOWN
+                record.reconciliation_required = True
+                record.message = str(exc)
+                logger.critical("Manual order %s state UNKNOWN after timeout: %s", exec_id, exc)
                 self.circuit_breaker_record_failure()
 
-        except UnknownOrderStateError as exc:
-            t_resp_done = time.perf_counter_ns()
-            metrics = HotPathMetrics(
-                trigger_timestamp_ns=t_trigger,
-                risk_completion_timestamp_ns=t_risk_done,
-                request_timestamp_ns=t_req_start,
-                response_timestamp_ns=t_resp_done,
-            )
-            record.metrics = metrics
-            record.state = ExecutionOrderState.UNKNOWN
-            record.reconciliation_required = True
-            record.message = str(exc)
-            logger.critical("Manual order %s state UNKNOWN after timeout: %s", exec_id, exc)
-            self.circuit_breaker_record_failure()
+            except (ValidationError, OrderRejected) as exc:
+                t_resp_done = time.perf_counter_ns()
+                record.state = ExecutionOrderState.REJECTED
+                record.message = str(exc)
+                self.circuit_breaker_record_failure()
 
-        except (ValidationError, OrderRejected) as exc:
-            t_resp_done = time.perf_counter_ns()
-            record.state = ExecutionOrderState.REJECTED
-            record.message = str(exc)
-            self.circuit_breaker_record_failure()
+            except Exception as exc:
+                t_resp_done = time.perf_counter_ns()
+                record.state = ExecutionOrderState.REJECTED
+                record.message = f"Unexpected execution error: {exc}"
+                self.circuit_breaker_record_failure()
 
-        except Exception as exc:
-            t_resp_done = time.perf_counter_ns()
-            record.state = ExecutionOrderState.REJECTED
-            record.message = f"Unexpected execution error: {exc}"
-            self.circuit_breaker_record_failure()
+        finally:
+            if side == Side.SELL and self.risk_engine:
+                user_key = f"{user_id}:{symbol.strip().upper()}"
+                self.risk_engine.reservation_manager.release(user_key, exec_id)
 
         self.execution_records[record.execution_id] = record
         if self.store:

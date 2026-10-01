@@ -16,6 +16,9 @@ async function main() {
         }
 
         const nepse = new Nepse();
+        if (typeof nepse.setTLSVerification === 'function') {
+            nepse.setTLSVerification(false);
+        }
         const mode = process.argv[2];
 
         if (mode === '--history') {
@@ -42,13 +45,21 @@ async function main() {
                 const symbolsRaw = process.argv[3] || '';
                 symbols = symbolsRaw.split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
             } else {
-                // Fetch all active live market symbols
+                // Fetch all active live market symbols or idMap keys
                 try {
-                    const live = await nepse.getLiveMarket();
-                    if (Array.isArray(live)) {
-                        symbols = live.map(x => x.symbol || x.securityName || x.scrip).filter(Boolean);
+                    const todayData = await nepse.getTodaysPriceVolumeHistory({ page: 0, size: 500 });
+                    if (todayData && Array.isArray(todayData.content) && todayData.content.length > 0) {
+                        symbols = todayData.content.map(x => x.symbol).filter(Boolean);
+                    } else {
+                        const live = await nepse.getLiveMarket();
+                        if (Array.isArray(live) && live.length > 0) {
+                            symbols = live.map(x => x.symbol || x.securityName || x.scrip).filter(Boolean);
+                        }
                     }
                 } catch (e) {
+                    // fallback to idMap keys
+                }
+                if (!symbols.length) {
                     symbols = Array.from(idMap.keys());
                 }
             }
@@ -70,8 +81,69 @@ async function main() {
                 }));
             }
             console.log(JSON.stringify(results));
+        } else if (mode === '--live-full' || mode === '--live-all') {
+            // Returns combined live status, indices, summary, and items
+            let status = null;
+            let indices = [];
+            let summary = null;
+            let items = [];
+
+            try {
+                status = await nepse.getMarketStatus();
+            } catch (e) {}
+
+            try {
+                indices = await nepse.getNepseIndex();
+            } catch (e) {}
+
+            try {
+                summary = await nepse.getMarketSummary();
+            } catch (e) {}
+
+            try {
+                const live = await nepse.getLiveMarket();
+                if (Array.isArray(live) && live.length > 0) {
+                    items = live;
+                }
+            } catch (e) {}
+
+            if (!items.length) {
+                try {
+                    const today = await nepse.getTodaysPriceVolumeHistory({ page: 0, size: 500 });
+                    if (today && Array.isArray(today.content) && today.content.length > 0) {
+                        items = today.content;
+                    }
+                } catch (e) {}
+            }
+
+            console.log(JSON.stringify({
+                marketStatus: status,
+                indices: indices,
+                summary: summary,
+                items: items,
+            }));
+        } else if (mode === '--market-summary') {
+            let status = null;
+            let indices = [];
+            let summary = null;
+            try { status = await nepse.getMarketStatus(); } catch (e) {}
+            try { indices = await nepse.getNepseIndex(); } catch (e) {}
+            try { summary = await nepse.getMarketSummary(); } catch (e) {}
+            console.log(JSON.stringify({ marketStatus: status, indices, summary }));
         } else {
-            const data = await nepse.getLiveMarket();
+            // Default live market items
+            let data = [];
+            try {
+                data = await nepse.getLiveMarket();
+            } catch (e) {}
+            if (!Array.isArray(data) || data.length === 0) {
+                try {
+                    const today = await nepse.getTodaysPriceVolumeHistory({ page: 0, size: 500 });
+                    if (today && Array.isArray(today.content)) {
+                        data = today.content;
+                    }
+                } catch (e) {}
+            }
             console.log(JSON.stringify(data));
         }
     } catch (err) {

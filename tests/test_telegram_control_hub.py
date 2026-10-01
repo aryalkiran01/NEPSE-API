@@ -25,17 +25,23 @@ def test_control_hub_keyboard_structure():
     labels = [btn["text"] for btn in flat]
     callbacks = [btn["callback_data"] for btn in flat]
     
-    assert "📊 Market" in labels
-    assert "🔥 Hot Stocks" in labels
-    assert "🔎 Scrip" in labels
-    assert "📈 Signals" in labels
-    assert "🟢 BUY" in labels
-    assert "🔴 SELL" in labels
-    assert "💼 Portfolio" in labels
-    assert "📋 Orders" in labels
-    assert "⚙️ TMS Account" in labels
-    assert "⚙️ Settings" in labels
-    assert "❓ Help" in labels
+    assert "📊 MARKET" in labels
+    assert "🔥 HOT STOCKS" in labels
+    assert "💰 BUY" in labels
+    assert "📉 SELL" in labels
+    assert "📋 PORTFOLIO" in labels
+    assert "📦 ORDERS" in labels
+    assert "🎯 STRATEGIES" in labels
+    assert "➕ ADD STRATEGY" in labels
+    assert "📍 POSITIONS" in labels
+    assert "💵 P/L" in labels
+    assert "📜 HISTORY" in labels
+    assert "📊 SLIPPAGE" in labels
+    assert "⏱ LATENCY" in labels
+    assert "⚙️ STATUS" in labels
+    assert "🛑 KILL" in labels
+    assert "▶️ RESUME" in labels
+    assert "❓ HELP" in labels
     
     assert "/market" in callbacks
     assert "/hot" in callbacks
@@ -43,8 +49,16 @@ def test_control_hub_keyboard_structure():
     assert "/sell" in callbacks
     assert "/portfolio" in callbacks
     assert "/orders" in callbacks
-    assert "/tms" in callbacks
+    assert "STRATEGIES" in callbacks
+    assert "ADD_STRATEGY" in callbacks
+    assert "/positions" in callbacks
+    assert "/pnl" in callbacks
+    assert "/history" in callbacks
+    assert "/slippage" in callbacks
+    assert "/latency" in callbacks
     assert "/status" in callbacks
+    assert "/kill" in callbacks
+    assert "/resume" in callbacks
     assert "/help" in callbacks
 
 
@@ -201,4 +215,162 @@ async def test_handle_buy_usage_and_paper_execution():
     assert "GCIL" in res3
     assert "401.3" in res3
     assert "/confirm_order" in res3
+
+
+@pytest.mark.anyio
+async def test_menu_command_returns_control_hub():
+    bot = TelegramControlBot(mode=TradingMode.PAPER)
+    cmd = parse_telegram_message("/menu", "123", "456")
+    text, markup = await bot.process_command_with_markup(cmd)
+    
+    assert "NEPSE Fast Trader Control Hub" in text
+    assert markup is not None
+    flat_callbacks = [btn["callback_data"] for row in markup["inline_keyboard"] for btn in row]
+    assert "STRATEGIES" in flat_callbacks
+    assert "ADD_STRATEGY" in flat_callbacks
+
+
+@pytest.mark.anyio
+async def test_strategies_callback_opens_active_strategy_list():
+    from nepse_tms.strategy.engine import StrategyEngine
+    from nepse_tms.telegram.commands import parse_add_strategy_command
+
+    engine = StrategyEngine()
+    cfg = parse_add_strategy_command("GCIL SELL 100 target=568 sl=505")
+    engine.register_strategy(cfg)
+
+    bot = TelegramControlBot(strategy_engine=engine, mode=TradingMode.PAPER)
+    cmd = parse_telegram_message("STRATEGIES", "123", "456")
+    text, markup = await bot.process_command_with_markup(cmd)
+
+    assert "STRATEGIES" in text
+    assert "ACTIVE STRATEGIES" in text
+    assert cfg.strategy_id in text
+    assert "GCIL" in text
+    assert "SELL" in text
+    assert "100" in text
+    assert "568.00" in text
+    assert "505.00" in text
+    assert "WATCHING" in text
+
+    # Verify buttons attached
+    assert markup is not None
+    flat_cbs = [btn["callback_data"] for row in markup["inline_keyboard"] for btn in row]
+    assert f"VIEW_STRATEGY:{cfg.strategy_id}" in flat_cbs
+    assert f"PAUSE_STRATEGY:{cfg.strategy_id}" in flat_cbs
+    assert f"ARM_STRATEGY:{cfg.strategy_id}" in flat_cbs
+    assert f"REMOVE_STRATEGY:{cfg.strategy_id}" in flat_cbs
+    assert "ADD_STRATEGY" in flat_cbs
+    assert "REFRESH_STRATEGIES" in flat_cbs
+    assert "BACK_TO_HUB" in flat_cbs
+
+
+@pytest.mark.anyio
+async def test_add_strategy_callback_starts_add_flow():
+    bot = TelegramControlBot(mode=TradingMode.PAPER)
+    cmd = parse_telegram_message("ADD_STRATEGY", "123", "456")
+    text, markup = await bot.process_command_with_markup(cmd)
+
+    assert "/add" in text
+    assert "SYMBOL" in text
+    assert "Examples:" in text
+    assert markup is not None
+    flat_cbs = [btn["callback_data"] for row in markup["inline_keyboard"] for btn in row]
+    assert "STRATEGIES" in flat_cbs
+    assert "BACK_TO_HUB" in flat_cbs
+
+
+@pytest.mark.anyio
+async def test_strategy_action_callbacks():
+    from nepse_tms.strategy.engine import StrategyEngine
+    from nepse_tms.strategy.enums import StrategyState
+    from nepse_tms.telegram.commands import parse_add_strategy_command
+
+    engine = StrategyEngine()
+    cfg = parse_add_strategy_command("HDL BUY 50 target=1800 sl=1600")
+    engine.register_strategy(cfg)
+
+    bot = TelegramControlBot(strategy_engine=engine, mode=TradingMode.PAPER)
+
+    # 1. VIEW_STRATEGY:<id>
+    cmd_view = parse_telegram_message(f"VIEW_STRATEGY:{cfg.strategy_id}", "123", "456")
+    text_view, markup_view = await bot.process_command_with_markup(cmd_view)
+    assert cfg.strategy_id in text_view
+    assert "HDL" in text_view
+    assert "1800" in text_view
+    assert markup_view is not None
+
+    # 2. PAUSE_STRATEGY:<id>
+    cmd_pause = parse_telegram_message(f"PAUSE_STRATEGY:{cfg.strategy_id}", "123", "456")
+    text_pause, _ = await bot.process_command_with_markup(cmd_pause)
+    assert "PAUSED" in text_pause
+    assert cfg.status == StrategyState.CREATED
+
+    # 3. ARM_STRATEGY:<id>
+    cmd_arm = parse_telegram_message(f"ARM_STRATEGY:{cfg.strategy_id}", "123", "456")
+    text_arm, _ = await bot.process_command_with_markup(cmd_arm)
+    assert "ARMED" in text_arm
+    assert cfg.status in (StrategyState.ARMED, StrategyState.WATCHING)
+
+    # 4. REMOVE_STRATEGY:<id>
+    cmd_remove = parse_telegram_message(f"REMOVE_STRATEGY:{cfg.strategy_id}", "123", "456")
+    text_remove, _ = await bot.process_command_with_markup(cmd_remove)
+    assert "CANCELLED" in text_remove
+    assert cfg.status == StrategyState.CANCELLED
+
+
+@pytest.mark.anyio
+async def test_back_to_hub_callback():
+    bot = TelegramControlBot(mode=TradingMode.PAPER)
+    cmd = parse_telegram_message("BACK_TO_HUB", "123", "456")
+    text, markup = await bot.process_command_with_markup(cmd)
+
+    assert "NEPSE Fast Trader Control Hub" in text
+    assert markup is not None
+
+
+@pytest.mark.anyio
+async def test_persisted_strategies_appear_in_control_hub_after_restart(tmp_path):
+    from nepse_tms.db.database import Database
+    from nepse_tms.db.writer import AsyncDatabaseWriter
+    from nepse_tms.strategy.engine import StrategyEngine
+
+    db_path = str(tmp_path / "test_hub_restart.db")
+    db = Database(db_path)
+    await db.connect()
+    writer = AsyncDatabaseWriter(db)
+
+    # Bot 1 creates and confirms a strategy
+    engine1 = StrategyEngine()
+    bot1 = TelegramControlBot(strategy_engine=engine1, db_writer=writer, require_confirmation=False)
+    cmd_add = parse_telegram_message("/add SHIVM SELL 200 target=620 sl=540 trailing=15", chat_id="100", user_id="U1")
+    await bot1.process_command(cmd_add)
+
+    strat_id = list(engine1.strategies.keys())[0]
+
+    # Bot 2 starts fresh (simulating restart)
+    engine2 = StrategyEngine()
+    bot2 = TelegramControlBot(strategy_engine=engine2, db_writer=writer, require_confirmation=False)
+    await bot2.rehydrate_strategies()
+
+    # Tap STRATEGIES button in Control Hub
+    cmd_strat = parse_telegram_message("STRATEGIES", chat_id="100", user_id="U1")
+    text_strat, markup_strat = await bot2.process_command_with_markup(cmd_strat)
+
+    assert "STRATEGIES" in text_strat
+    assert strat_id in text_strat
+    assert "SHIVM" in text_strat
+    assert "200" in text_strat
+    assert "620.00" in text_strat
+    assert "540.00" in text_strat
+    assert "Trail Rs. 15.00" in text_strat
+
+    # Tap VIEW button
+    cmd_view = parse_telegram_message(f"VIEW_STRATEGY:{strat_id}", chat_id="100", user_id="U1")
+    text_view, _ = await bot2.process_command_with_markup(cmd_view)
+    assert strat_id in text_view
+    assert "SHIVM" in text_view
+    assert "620.00" in text_view
+
+    await db.close()
 

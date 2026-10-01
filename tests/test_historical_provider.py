@@ -158,10 +158,10 @@ async def test_scrip_command_insufficient_history_returns_clear_message():
     provider.historical_provider.fetch_symbol_raw_history = AsyncMock(return_value=[])
 
     bot = TelegramControlBot(mode=TradingMode.PAPER, market_provider=provider)
-    cmd = parse_telegram_message("/scrip UNKNOWN", "123", "456")
+    cmd = parse_telegram_message("/scrip PCIL", "123", "456")
     res = await bot.process_command(cmd)
 
-    assert "SCRIP OVERVIEW: UNKNOWN" in res
+    assert "SCRIP OVERVIEW: PCIL" in res
     assert "RSI (14): Insufficient Data" in res
 
 

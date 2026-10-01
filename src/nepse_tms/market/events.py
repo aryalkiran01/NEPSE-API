@@ -30,6 +30,13 @@ class PriceEvent:
     high_price: Optional[float] = None
     low_price: Optional[float] = None
     close_price: Optional[float] = None
+    price_source: Optional[str] = None
+    is_stale_flag: Optional[bool] = None
+    quote_timestamp: Optional[int | float | str] = None
+    session: Optional[str] = None
+    data_quality: str = "LIVE"
+    dpr_low: Optional[float] = None
+    dpr_high: Optional[float] = None
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property
@@ -43,5 +50,13 @@ class PriceEvent:
         return self.age_ns / 1_000_000.0
 
     def is_stale(self, max_age_ms: float = 5000.0) -> bool:
-        """True if the price event exceeds the maximum allowable age."""
+        """True if the price event exceeds the maximum allowable age or is explicitly marked stale/invalid."""
+        if self.is_stale_flag is True or self.data_quality in (
+            "PREVIOUS_SESSION",
+            "CACHED_FALLBACK",
+            "INVALID",
+            "STALE",
+            "NO_USABLE_PRICE",
+        ):
+            return True
         return self.age_ms > max_age_ms

@@ -89,7 +89,7 @@ class ConfirmationToken:
 
     token_id: str
     user_id: str
-    action: str  # BUY or SELL
+    action: str  # BUY, SELL, or CANCEL_EXCHANGE_ORDER
     symbol: str
     side: str
     quantity: int
@@ -97,6 +97,7 @@ class ConfirmationToken:
     target: Optional[float] = None
     stop_loss: Optional[float] = None
     order_mode: str = "NORMAL"
+    order_id: Optional[str] = None
     created_at_sec: float = field(default_factory=time.time)
     ttl_sec: float = 60.0  # Expire after 60 seconds
 
@@ -126,6 +127,7 @@ class ConfirmationManager:
         stop_loss: Optional[float] = None,
         ttl_sec: float = 60.0,
         order_mode: str = "NORMAL",
+        order_id: Optional[str] = None,
     ) -> ConfirmationToken:
         token_id = f"CONF-{uuid.uuid4().hex[:8].upper()}"
         tok = ConfirmationToken(
@@ -139,6 +141,7 @@ class ConfirmationManager:
             target=target,
             stop_loss=stop_loss,
             order_mode=order_mode,
+            order_id=order_id,
             created_at_sec=time.time(),
             ttl_sec=ttl_sec,
         )

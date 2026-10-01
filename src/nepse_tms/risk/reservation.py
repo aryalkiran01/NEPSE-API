@@ -21,7 +21,9 @@ class QuantityReservationManager:
     ) -> bool:
         """Attempt to reserve quantity for a symbol."""
         symbol = symbol.strip().upper()
-        current_reserved = sum(self._reservations.get(symbol, {}).values())
+        current_reserved = sum(
+            v for k, v in self._reservations.get(symbol, {}).items() if k != reservation_id
+        )
         if current_reserved + quantity > free_quantity:
             return False
         if symbol not in self._reservations:
@@ -35,10 +37,15 @@ class QuantityReservationManager:
         if symbol in self._reservations:
             self._reservations[symbol].pop(reservation_id, None)
 
-    def get_available_free(self, symbol: str, total_free: int) -> int:
+    def get_available_free(
+        self, symbol: str, total_free: int, exclude_reservation_id: str | None = None
+    ) -> int:
         """Return remaining free quantity taking active reservations into account."""
         symbol = symbol.strip().upper()
-        reserved = sum(self._reservations.get(symbol, {}).values())
+        reserved = sum(
+            v for k, v in self._reservations.get(symbol, {}).items()
+            if exclude_reservation_id is None or k != exclude_reservation_id
+        )
         return max(0, total_free - reserved)
 
     def clear(self) -> None:

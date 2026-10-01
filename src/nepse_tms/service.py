@@ -76,10 +76,7 @@ class TradingService:
         cancel_orders_on_shutdown: bool = False,
         watchdog_check_interval_sec: float = 2.0,
     ) -> None:
-        if isinstance(mode, TradingMode):
-            self.mode = mode
-        else:
-            self.mode = TradingMode(str(mode).upper())
+        self.mode = TradingMode.parse(mode)
         self.db_path = db_path
         self.tms_broker_id = tms_broker_id or os.getenv("TMS_BROKER_ID")
         try:
@@ -195,7 +192,9 @@ class TradingService:
 
         # 3. Load Persistent State & Perform Startup Reconciliation
         await self.state_store.load_from_db()
-        logger.info("Loaded persistent state from database.")
+        if hasattr(self.telegram_bot, "rehydrate_strategies"):
+            await self.telegram_bot.rehydrate_strategies()
+        logger.info("Loaded persistent state and strategies from database.")
 
         recon_report = await self.reconciliation_engine.perform_startup_reconciliation()
         logger.info(

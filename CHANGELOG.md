@@ -35,5 +35,3 @@ Initial release.
   upper bound) and a `clamp()` result the portal would always reject. The
   client now detects a price outside the day's DPR range and raises
   `StalePrice` instead of deriving a band from it.
-
-[0.1.0]: https://github.com/DevAbhinav2073/nepse-tms-api/releases/tag/v0.1.0

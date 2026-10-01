@@ -63,6 +63,75 @@ class StrategyEngine:
         )
         return config.strategy_id
 
+    def restore_strategy(self, config: StrategyConfig) -> None:
+        """
+        Restore a persisted strategy from database after process restart.
+        Re-computes trigger prices if missing, populates execution history
+        for already-triggered legs to prevent duplicate orders, and sets
+        active watching state for un-triggered legs.
+        Terminal strategies are skipped.
+        """
+        terminal_states = {
+            StrategyState.CLOSED,
+            StrategyState.CANCELLED,
+            StrategyState.REJECTED,
+            StrategyState.EXPIRED,
+            StrategyState.FILLED,
+            StrategyState.ERROR,
+        }
+        if config.status in terminal_states:
+            logger.debug(
+                "Skipping restoration of terminal strategy %s (state=%s)",
+                config.strategy_id,
+                config.status,
+            )
+            return
+
+        for leg in config.legs:
+            if leg.computed_trigger_price == 0.0 and config.entry_price > 0:
+                compute_initial_trigger_price(config.entry_price, leg)
+
+            # Prevent duplicate re-execution of legs that were already triggered
+            if leg.triggered or leg.status in (StrategyState.TRIGGERED, StrategyState.ORDER_PENDING, StrategyState.FILLED):
+                exec_key = f"{config.strategy_id}:{leg.leg_id}"
+                self._execution_history.add(exec_key)
+                if leg.execution_id:
+                    self._execution_history.add(leg.execution_id)
+            elif config.status in (StrategyState.ARMED, StrategyState.WATCHING) and leg.status not in terminal_states:
+                leg.status = StrategyState.WATCHING
+
+        if config.status in (StrategyState.ARMED, StrategyState.WATCHING):
+            config.status = StrategyState.WATCHING
+
+        self.strategies[config.strategy_id] = config
+        logger.info(
+            "Restored strategy %s for %s (%s, %d legs)",
+            config.strategy_id,
+            config.symbol,
+            config.status.value if hasattr(config.status, "value") else str(config.status),
+            len(config.legs),
+        )
+
+    def get_strategy(self, strategy_id: str) -> Optional[StrategyConfig]:
+        """Retrieve strategy by ID."""
+        return self.strategies.get(strategy_id)
+
+    def get_all_strategies(self) -> List[StrategyConfig]:
+        """Retrieve all currently registered strategies."""
+        return list(self.strategies.values())
+
+    def get_active_strategies(self) -> List[StrategyConfig]:
+        """Retrieve all active (non-terminal) strategies."""
+        terminal_states = {
+            StrategyState.CLOSED,
+            StrategyState.CANCELLED,
+            StrategyState.REJECTED,
+            StrategyState.EXPIRED,
+            StrategyState.FILLED,
+            StrategyState.ERROR,
+        }
+        return [s for s in self.strategies.values() if s.status not in terminal_states]
+
     def cancel_strategy(self, strategy_id: str, reason: str = "User cancelled") -> bool:
         """Cancel an active strategy and all its un-triggered legs."""
         config = self.strategies.get(strategy_id)

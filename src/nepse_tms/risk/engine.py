@@ -233,14 +233,48 @@ class RiskEngine:
         dpr_low: Optional[float] = None,
         dpr_high: Optional[float] = None,
         tick_size: Optional[float] = None,
+        reservation_id: Optional[str] = None,
+        previous_close: Optional[float] = None,
     ) -> RiskCheckResult:
         """
         Validate a manual order (e.g. from Telegram) against all risk limits.
-        Enforces user isolation, quantity bounds, price bands (or DPR for AMO), collateral, kill switch,
+        Enforces user isolation, quantity bounds, price bands (or AMO +-15% of previous close), collateral, kill switch,
         circuit breaker, stale market data, and quantity reservations.
         """
         failed: List[str] = []
         is_amo = str(order_mode).upper() == "AMO"
+
+        market_ltp = price_event.price if price_event else None
+        amo_low: Optional[float] = None
+        amo_high: Optional[float] = None
+        if is_amo:
+            if previous_close is not None and previous_close > 0:
+                amo_low = round(previous_close * 0.85, 2)
+                amo_high = round(previous_close * 1.15, 2)
+            elif dpr_low is not None and dpr_high is not None and dpr_low > 0:
+                amo_low = dpr_low
+                amo_high = dpr_high
+
+            obs_ts = price_event.observation_timestamp if price_event else None
+            logger.info(
+                "[DIAGNOSTIC] AMO Risk Validation | symbol=%s, previous_close=%s, amo_low=%s, amo_high=%s, user_order_price=%.2f, market_ltp=%s, selected_observation_timestamp=%s",
+                symbol,
+                f"{previous_close:.2f}" if previous_close is not None else "None",
+                f"{amo_low:.2f}" if amo_low is not None else "None",
+                f"{amo_high:.2f}" if amo_high is not None else "None",
+                price,
+                market_ltp,
+                obs_ts,
+            )
+        else:
+            logger.info(
+                "[DIAGNOSTIC] RiskEngine validation | market_ltp=%s, order_price=%.2f, draft.price=%.2f, risk_order.price=%.2f, order_mode=%s",
+                market_ltp,
+                price,
+                price,
+                price,
+                order_mode,
+            )
 
         # 1. Authenticated user isolation
         if not user_id or user_id.strip() == "":
@@ -283,16 +317,25 @@ class RiskEngine:
         if price <= 0:
             failed.append("PRICE_NON_POSITIVE")
         elif is_amo:
-            # AMO Price Validation: enforce tick size and Daily Price Range bounds
+            # AMO Price Validation: enforce tick size and AMO +-15% price band around previous close
             if tick_size and tick_size > 0:
                 if abs(round(price / tick_size) * tick_size - price) > 1e-9:
                     problems_tick = f"PRICE_NOT_ON_TICK_{tick_size}"
                     failed.append(problems_tick)
-            if dpr_low is not None and dpr_high is not None and dpr_low > 0 and dpr_high >= dpr_low:
+            if previous_close is not None and previous_close > 0:
+                amo_low_bound = round(previous_close * 0.85, 2)
+                amo_high_bound = round(previous_close * 1.15, 2)
+                if price < amo_low_bound - 1e-9 or price > amo_high_bound + 1e-9:
+                    failed.append(
+                        f"PRICE_OUTSIDE_AMO_RANGE (Price Rs {price:.2f} outside ±15% [{amo_low_bound:.2f}, {amo_high_bound:.2f}] of previous close {previous_close:.2f})"
+                    )
+            elif dpr_low is not None and dpr_high is not None and dpr_low > 0 and dpr_high >= dpr_low:
                 if not (dpr_low <= price <= dpr_high):
                     failed.append(
                         f"PRICE_OUTSIDE_DPR_RANGE (Price Rs {price:.2f} outside [{dpr_low:.2f}, {dpr_high:.2f}])"
                     )
+            else:
+                failed.append("MISSING_PREVIOUS_CLOSE_DATA (AMO requires genuine previous close price)")
         elif price_event and price_event.price > 0:
             lower_band = price_event.price * 0.90
             upper_band = price_event.price * 1.10
@@ -321,9 +364,10 @@ class RiskEngine:
 
         # 13. Available free quantity & reservation (for SELL)
         user_symbol_key = f"{user_id}:{symbol.upper()}"
+        res_id = reservation_id or f"manual-{time.perf_counter_ns()}"
         if side == Side.SELL and free_quantity is not None:
             available_free = self.reservation_manager.get_available_free(
-                user_symbol_key, int(free_quantity)
+                user_symbol_key, int(free_quantity), exclude_reservation_id=res_id
             )
             if quantity > available_free:
                 failed.append(
@@ -337,9 +381,8 @@ class RiskEngine:
 
         # Reserve quantity for SELL orders
         if side == Side.SELL and free_quantity is not None:
-            reservation_id = f"manual-{time.perf_counter_ns()}"
             reserved_ok = self.reservation_manager.reserve(
-                user_symbol_key, reservation_id, quantity, int(free_quantity)
+                user_symbol_key, res_id, quantity, int(free_quantity)
             )
             if not reserved_ok:
                 failed.append("QUANTITY_RESERVATION_RACE_FAILED")

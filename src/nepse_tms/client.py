@@ -499,6 +499,94 @@ class TmsClient:
             "orderPrice": price,
         }
 
+    def after_market_order(
+        self,
+        side: Side | str,
+        symbol: str,
+        quantity: int,
+        price: float,
+        *,
+        previous_close: Optional[float] = None,
+        dry_run: bool = False,
+    ) -> OrderResult:
+        """
+        Submit an After Market Order (AMO) via POST /tmsapi/orderApi/after-market-order.
+        Does NOT call normal price_band() or closed-market LTP placeholder endpoints.
+        Enforces tick size and AMO +-15% bounds around previous completed session close.
+        """
+        t0 = time.perf_counter_ns()
+        parsed_side = Side.parse(side)
+        if quantity <= 0:
+            raise OrderRejected("quantity must be positive", ["quantity <= 0"])
+        if price <= 0:
+            raise OrderRejected("price must be positive", ["price <= 0"])
+
+        sec = self.security(symbol)
+        problems: list[str] = []
+        if sec.tick_size and sec.tick_size > 0:
+            if abs(round(price / sec.tick_size) * sec.tick_size - price) > 1e-9:
+                problems.append(f"price {price} is not on the {sec.tick_size} tick")
+        prev_c = previous_close or getattr(sec, "previous_close", None)
+        if prev_c is not None and prev_c > 0:
+            amo_low = round(prev_c * 0.85, 2)
+            amo_high = round(prev_c * 1.15, 2)
+            if price < amo_low - 1e-9 or price > amo_high + 1e-9:
+                problems.append(
+                    f"price {price:.2f} is outside the AMO ±15% range [{amo_low:.2f}, {amo_high:.2f}] of previous close {prev_c:.2f}"
+                )
+        elif sec.dpr_low and sec.dpr_high and sec.dpr_low > 0 and sec.dpr_high >= sec.dpr_low:
+            if not (sec.dpr_low <= price <= sec.dpr_high):
+                problems.append(
+                    f"price {price} is outside the daily price range {sec.dpr_low:.2f}-{sec.dpr_high:.2f}"
+                )
+        if sec.board_lot and quantity % sec.board_lot:
+            problems.append(f"quantity must be a multiple of {sec.board_lot}")
+        if sec.max_quantity and quantity > sec.max_quantity:
+            problems.append(f"quantity exceeds the maximum {sec.max_quantity}")
+        if parsed_side is Side.SELL:
+            free = self.free_quantity(sec.symbol)
+            if quantity > free:
+                problems.append(
+                    f"only {free:.0f} free {sec.symbol} available to sell"
+                )
+
+        if problems:
+            raise OrderRejected(
+                f"AMO {parsed_side} {quantity} {sec.symbol} @ {price} rejected: "
+                + "; ".join(problems),
+                problems,
+            )
+
+        payload = self.build_amo_order(sec, parsed_side, quantity, price)
+        t1 = time.perf_counter_ns()
+
+        if dry_run:
+            t2 = time.perf_counter_ns()
+            latency = LatencyMetrics(t0_prep_start_ns=t0, t1_send_start_ns=t1, t2_recv_done_ns=t2)
+            return OrderResult(
+                submitted=False, side=parsed_side, symbol=sec.symbol, quantity=quantity,
+                price=price, band=None, dry_run=True,
+                message="validated; not submitted", payload=payload,
+                latency=latency, order_mode="AMO",
+            )
+
+        response = self.request("POST", "/tmsapi/orderApi/after-market-order", json=payload)
+        t2 = time.perf_counter_ns()
+        latency = LatencyMetrics(t0_prep_start_ns=t0, t1_send_start_ns=t1, t2_recv_done_ns=t2)
+        try:
+            body = response.json()
+            ok = response.status_code == 200 and str(body.get("status")) == "200"
+            message = body.get("message")
+            order_id = str(body.get("data")) if body.get("data") is not None else None
+        except Exception:
+            ok, message, order_id = False, response.text[:300], None
+
+        return OrderResult(
+            submitted=ok, side=parsed_side, symbol=sec.symbol, quantity=quantity,
+            price=price, band=None, message=message, payload=payload,
+            exchange_order_id=order_id, latency=latency, order_mode="AMO",
+        )
+
     def place_order(
         self,
         side: Side | str,
@@ -511,99 +599,18 @@ class TmsClient:
         check_band: bool = True,
         order_mode: str = "NORMAL",
     ) -> OrderResult:
-        """
-        Place a limit order (NORMAL or AMO).
-
-        Everything that decides what gets traded is checked against data read
-        back from the portal in this same call: the scrip comes from the
-        securities master, the price from the live band (or DPR for AMO), and a sell is sized
-        against free depository quantity.
-
-        Args:
-            side: ``BUY``/``SELL`` or a :class:`Side`.
-            symbol: Exact scrip symbol, e.g. ``"CIT"``.
-            quantity: Number of shares (kitta).
-            price: Limit price.
-            dry_run: Validate and build the payload without submitting.
-            allow_crossing: When False, refuse an order that could execute
-                immediately (a buy at/above LTP, a sell at/below it). Use for
-                orders that are meant to rest.
-            check_band: When False, skip the band check and let the portal
-                decide. Only useful if the band endpoint is unavailable.
-            order_mode: ``NORMAL`` (default) or ``AMO``.
-
-        Raises:
-            OrderRejected: the request failed validation; nothing was sent.
-        """
-        is_amo = str(order_mode).upper() == "AMO"
         t0 = time.perf_counter_ns()
-        side = Side.parse(side)
-        if quantity <= 0:
-            raise OrderRejected("quantity must be positive", ["quantity <= 0"])
-        if price <= 0:
-            raise OrderRejected("price must be positive", ["price <= 0"])
-
-        sec = self.security(symbol)
-
-        if is_amo:
-            problems: list[str] = []
-            if sec.tick_size and sec.tick_size > 0:
-                if abs(round(price / sec.tick_size) * sec.tick_size - price) > 1e-9:
-                    problems.append(f"price {price} is not on the {sec.tick_size} tick")
-            if sec.dpr_low and sec.dpr_high and sec.dpr_low > 0 and sec.dpr_high >= sec.dpr_low:
-                if not (sec.dpr_low <= price <= sec.dpr_high):
-                    problems.append(
-                        f"price {price} is outside the daily price range {sec.dpr_low:.2f}-{sec.dpr_high:.2f}"
-                    )
-            if sec.board_lot and quantity % sec.board_lot:
-                problems.append(f"quantity must be a multiple of {sec.board_lot}")
-            if sec.max_quantity and quantity > sec.max_quantity:
-                problems.append(f"quantity exceeds the maximum {sec.max_quantity}")
-            if side is Side.SELL:
-                free = self.free_quantity(sec.symbol)
-                if quantity > free:
-                    problems.append(
-                        f"only {free:.0f} free {sec.symbol} available to sell"
-                    )
-
-            if problems:
-                raise OrderRejected(
-                    f"AMO {side} {quantity} {sec.symbol} @ {price} rejected: "
-                    + "; ".join(problems),
-                    problems,
-                )
-
-            payload = self.build_amo_order(sec, side, quantity, price)
-            t1 = time.perf_counter_ns()
-
-            if dry_run:
-                t2 = time.perf_counter_ns()
-                latency = LatencyMetrics(t0_prep_start_ns=t0, t1_send_start_ns=t1, t2_recv_done_ns=t2)
-                return OrderResult(
-                    submitted=False, side=side, symbol=sec.symbol, quantity=quantity,
-                    price=price, band=None, dry_run=True,
-                    message="validated; not submitted", payload=payload,
-                    latency=latency, order_mode="AMO",
-                )
-
-            response = self.request("POST", "/tmsapi/orderApi/after-market-order", json=payload)
-            t2 = time.perf_counter_ns()
-            latency = LatencyMetrics(t0_prep_start_ns=t0, t1_send_start_ns=t1, t2_recv_done_ns=t2)
-            try:
-                body = response.json()
-                ok = response.status_code == 200 and str(body.get("status")) == "200"
-                message = body.get("message")
-                order_id = str(body.get("data")) if body.get("data") is not None else None
-            except Exception:
-                ok, message, order_id = False, response.text[:300], None
-
-            return OrderResult(
-                submitted=ok, side=side, symbol=sec.symbol, quantity=quantity,
-                price=price, band=None, message=message, payload=payload,
-                exchange_order_id=order_id, latency=latency, order_mode="AMO",
+        if str(order_mode).upper() == "AMO":
+            return self.after_market_order(
+                side=side, symbol=symbol, quantity=quantity, price=price, dry_run=dry_run
             )
 
         # NORMAL order path
+        side = Side.parse(side)
+        if quantity <= 0:
+            raise OrderRejected("quantity must be positive", ["quantity <= 0"])
+
+        sec = self.security(symbol)
         band = self.price_band(sec) if check_band else None
 
         problems = []
@@ -1128,6 +1135,95 @@ class TmsAsyncClient:
             "orderPrice": price,
         }
 
+    async def after_market_order(
+        self,
+        side: Side | str,
+        symbol: str,
+        quantity: int,
+        price: float,
+        *,
+        previous_close: Optional[float] = None,
+        dry_run: bool = False,
+    ) -> OrderResult:
+        """
+        Submit an After Market Order (AMO) via POST /tmsapi/orderApi/after-market-order.
+        Does NOT call normal price_band() or closed-market LTP placeholder endpoints.
+        Enforces tick size and AMO +-15% bounds around previous completed session close.
+        """
+        t0 = time.perf_counter_ns()
+        parsed_side = Side.parse(side)
+        if quantity <= 0:
+            raise OrderRejected("quantity must be positive", ["quantity <= 0"])
+        if price <= 0:
+            raise OrderRejected("price must be positive", ["price <= 0"])
+
+        sec = await self.security(symbol)
+
+        problems: list[str] = []
+        if sec.tick_size and sec.tick_size > 0:
+            if abs(round(price / sec.tick_size) * sec.tick_size - price) > 1e-9:
+                problems.append(f"price {price} is not on the {sec.tick_size} tick")
+        prev_c = previous_close or getattr(sec, "previous_close", None)
+        if prev_c is not None and prev_c > 0:
+            amo_low = round(prev_c * 0.85, 2)
+            amo_high = round(prev_c * 1.15, 2)
+            if price < amo_low - 1e-9 or price > amo_high + 1e-9:
+                problems.append(
+                    f"price {price:.2f} is outside the AMO ±15% range [{amo_low:.2f}, {amo_high:.2f}] of previous close {prev_c:.2f}"
+                )
+        elif sec.dpr_low and sec.dpr_high and sec.dpr_low > 0 and sec.dpr_high >= sec.dpr_low:
+            if not (sec.dpr_low <= price <= sec.dpr_high):
+                problems.append(
+                    f"price {price} is outside the daily price range {sec.dpr_low:.2f}-{sec.dpr_high:.2f}"
+                )
+        if sec.board_lot and quantity % sec.board_lot:
+            problems.append(f"quantity must be a multiple of {sec.board_lot}")
+        if sec.max_quantity and quantity > sec.max_quantity:
+            problems.append(f"quantity exceeds the maximum {sec.max_quantity}")
+        if parsed_side is Side.SELL:
+            free = await self.free_quantity(sec.symbol)
+            if quantity > free:
+                problems.append(
+                    f"only {free:.0f} free {sec.symbol} available to sell"
+                )
+
+        if problems:
+            raise OrderRejected(
+                f"AMO {parsed_side} {quantity} {sec.symbol} @ {price} rejected: "
+                + "; ".join(problems),
+                problems,
+            )
+
+        payload = self.build_amo_order(sec, parsed_side, quantity, price)
+        t1 = time.perf_counter_ns()
+
+        if dry_run:
+            t2 = time.perf_counter_ns()
+            latency = LatencyMetrics(t0_prep_start_ns=t0, t1_send_start_ns=t1, t2_recv_done_ns=t2)
+            return OrderResult(
+                submitted=False, side=parsed_side, symbol=sec.symbol, quantity=quantity,
+                price=price, band=None, dry_run=True,
+                message="validated; not submitted", payload=payload,
+                latency=latency, order_mode="AMO",
+            )
+
+        response = await self.request("POST", "/tmsapi/orderApi/after-market-order", json=payload)
+        t2 = time.perf_counter_ns()
+        latency = LatencyMetrics(t0_prep_start_ns=t0, t1_send_start_ns=t1, t2_recv_done_ns=t2)
+        try:
+            body = response.json()
+            ok = response.status_code == 200 and str(body.get("status")) == "200"
+            message = body.get("message")
+            order_id = str(body.get("data")) if body.get("data") is not None else None
+        except Exception:
+            ok, message, order_id = False, response.text[:300], None
+
+        return OrderResult(
+            submitted=ok, side=parsed_side, symbol=sec.symbol, quantity=quantity,
+            price=price, band=None, message=message, payload=payload,
+            exchange_order_id=order_id, latency=latency, order_mode="AMO",
+        )
+
     async def place_order(
         self,
         side: Side | str,
@@ -1140,72 +1236,9 @@ class TmsAsyncClient:
         check_band: bool = True,
         order_mode: str = "NORMAL",
     ) -> OrderResult:
-        is_amo = str(order_mode).upper() == "AMO"
-        t0 = time.perf_counter_ns()
-        side = Side.parse(side)
-        if quantity <= 0:
-            raise OrderRejected("quantity must be positive", ["quantity <= 0"])
-        if price <= 0:
-            raise OrderRejected("price must be positive", ["price <= 0"])
-
-        sec = await self.security(symbol)
-
-        if is_amo:
-            problems: list[str] = []
-            if sec.tick_size and sec.tick_size > 0:
-                if abs(round(price / sec.tick_size) * sec.tick_size - price) > 1e-9:
-                    problems.append(f"price {price} is not on the {sec.tick_size} tick")
-            if sec.dpr_low and sec.dpr_high and sec.dpr_low > 0 and sec.dpr_high >= sec.dpr_low:
-                if not (sec.dpr_low <= price <= sec.dpr_high):
-                    problems.append(
-                        f"price {price} is outside the daily price range {sec.dpr_low:.2f}-{sec.dpr_high:.2f}"
-                    )
-            if sec.board_lot and quantity % sec.board_lot:
-                problems.append(f"quantity must be a multiple of {sec.board_lot}")
-            if sec.max_quantity and quantity > sec.max_quantity:
-                problems.append(f"quantity exceeds the maximum {sec.max_quantity}")
-            if side is Side.SELL:
-                free = await self.free_quantity(sec.symbol)
-                if quantity > free:
-                    problems.append(
-                        f"only {free:.0f} free {sec.symbol} available to sell"
-                    )
-
-            if problems:
-                raise OrderRejected(
-                    f"AMO {side} {quantity} {sec.symbol} @ {price} rejected: "
-                    + "; ".join(problems),
-                    problems,
-                )
-
-            payload = self.build_amo_order(sec, side, quantity, price)
-            t1 = time.perf_counter_ns()
-
-            if dry_run:
-                t2 = time.perf_counter_ns()
-                latency = LatencyMetrics(t0_prep_start_ns=t0, t1_send_start_ns=t1, t2_recv_done_ns=t2)
-                return OrderResult(
-                    submitted=False, side=side, symbol=sec.symbol, quantity=quantity,
-                    price=price, band=None, dry_run=True,
-                    message="validated; not submitted", payload=payload,
-                    latency=latency, order_mode="AMO",
-                )
-
-            response = await self.request("POST", "/tmsapi/orderApi/after-market-order", json=payload)
-            t2 = time.perf_counter_ns()
-            latency = LatencyMetrics(t0_prep_start_ns=t0, t1_send_start_ns=t1, t2_recv_done_ns=t2)
-            try:
-                body = response.json()
-                ok = response.status_code == 200 and str(body.get("status")) == "200"
-                message = body.get("message")
-                order_id = str(body.get("data")) if body.get("data") is not None else None
-            except Exception:
-                ok, message, order_id = False, response.text[:300], None
-
-            return OrderResult(
-                submitted=ok, side=side, symbol=sec.symbol, quantity=quantity,
-                price=price, band=None, message=message, payload=payload,
-                exchange_order_id=order_id, latency=latency, order_mode="AMO",
+        if str(order_mode).upper() == "AMO":
+            return await self.after_market_order(
+                side=side, symbol=symbol, quantity=quantity, price=price, dry_run=dry_run
             )
 
         # NORMAL order path

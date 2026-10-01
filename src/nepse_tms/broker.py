@@ -142,6 +142,18 @@ class Broker(ABC):
         """Validate and place a limit order (NORMAL or AMO)."""
 
     @abstractmethod
+    def after_market_order(
+        self,
+        side: Side | str,
+        symbol: str,
+        quantity: int,
+        price: float,
+        *,
+        dry_run: bool = False,
+    ) -> OrderResult:
+        """Validate and submit an After Market Order (AMO)."""
+
+    @abstractmethod
     def cancel_order(self, exchange_order_id: str) -> bool:
         """Cancel an open order by exchange order ID."""
 
@@ -314,6 +326,25 @@ class TmsBroker(Broker):
 
     # ------------------------------------------------------------- Order Execution
 
+    def after_market_order(
+        self,
+        side: Side | str,
+        symbol: str,
+        quantity: int,
+        price: float,
+        *,
+        dry_run: bool = False,
+    ) -> OrderResult:
+        """Validate and submit an After Market Order (AMO)."""
+        return self.place_order(
+            side=side,
+            symbol=symbol,
+            quantity=quantity,
+            price=price,
+            dry_run=dry_run,
+            order_mode="AMO",
+        )
+
     def place_order(
         self,
         side: Side | str,
@@ -349,7 +380,15 @@ class TmsBroker(Broker):
             if sec.tick_size and sec.tick_size > 0:
                 if abs(round(price / sec.tick_size) * sec.tick_size - price) > 1e-9:
                     problems.append(f"price {price} is not on the {sec.tick_size} tick")
-            if sec.dpr_low and sec.dpr_high and sec.dpr_low > 0 and sec.dpr_high >= sec.dpr_low:
+            prev_c = getattr(sec, "previous_close", None)
+            if prev_c is not None and prev_c > 0:
+                amo_low = round(prev_c * 0.85, 2)
+                amo_high = round(prev_c * 1.15, 2)
+                if price < amo_low - 1e-9 or price > amo_high + 1e-9:
+                    problems.append(
+                        f"price {price:.2f} is outside the AMO ±15% range [{amo_low:.2f}, {amo_high:.2f}] of previous close {prev_c:.2f}"
+                    )
+            elif sec.dpr_low and sec.dpr_high and sec.dpr_low > 0 and sec.dpr_high >= sec.dpr_low:
                 if not (sec.dpr_low <= price <= sec.dpr_high):
                     problems.append(
                         f"price {price} is outside the daily price range {sec.dpr_low:.2f}-{sec.dpr_high:.2f}"
@@ -901,6 +940,28 @@ class TmsAsyncBroker(AsyncBroker):
 
     # ------------------------------------------------------------- Order Execution
 
+    async def after_market_order(
+        self,
+        side: Side | str,
+        symbol: str,
+        quantity: int,
+        price: float,
+        *,
+        dry_run: bool = False,
+    ) -> OrderResult:
+        """
+        Validate and submit an After Market Order (AMO) via /tmsapi/orderApi/after-market-order.
+        Does NOT call normal get_price_band() or closed-market LTP placeholder endpoints.
+        """
+        return await self.place_order(
+            side=side,
+            symbol=symbol,
+            quantity=quantity,
+            price=price,
+            dry_run=dry_run,
+            order_mode="AMO",
+        )
+
     async def place_order(
         self,
         side: Side | str,
@@ -934,7 +995,15 @@ class TmsAsyncBroker(AsyncBroker):
             if sec.tick_size and sec.tick_size > 0:
                 if abs(round(price / sec.tick_size) * sec.tick_size - price) > 1e-9:
                     problems.append(f"price {price} is not on the {sec.tick_size} tick")
-            if sec.dpr_low and sec.dpr_high and sec.dpr_low > 0 and sec.dpr_high >= sec.dpr_low:
+            prev_c = getattr(sec, "previous_close", None)
+            if prev_c is not None and prev_c > 0:
+                amo_low = round(prev_c * 0.85, 2)
+                amo_high = round(prev_c * 1.15, 2)
+                if price < amo_low - 1e-9 or price > amo_high + 1e-9:
+                    problems.append(
+                        f"price {price:.2f} is outside the AMO ±15% range [{amo_low:.2f}, {amo_high:.2f}] of previous close {prev_c:.2f}"
+                    )
+            elif sec.dpr_low and sec.dpr_high and sec.dpr_low > 0 and sec.dpr_high >= sec.dpr_low:
                 if not (sec.dpr_low <= price <= sec.dpr_high):
                     problems.append(
                         f"price {price} is outside the daily price range {sec.dpr_low:.2f}-{sec.dpr_high:.2f}"
@@ -972,73 +1041,12 @@ class TmsAsyncBroker(AsyncBroker):
                     problems=problems,
                 )
 
-            payload = self.client.build_amo_order(sec, parsed_side, quantity, price)
-            t1 = time.perf_counter_ns()
-
-            if dry_run:
-                t2 = time.perf_counter_ns()
-                latency = LatencyMetrics(t0_prep_start_ns=t0, t1_send_start_ns=t1, t2_recv_done_ns=t2)
-                return OrderResult(
-                    submitted=False,
-                    side=parsed_side,
-                    symbol=sec.symbol,
-                    quantity=quantity,
-                    price=price,
-                    band=None,
-                    dry_run=True,
-                    message="validated; dry-run mode (not submitted)",
-                    payload=payload,
-                    latency=latency,
-                    order_mode="AMO",
-                )
-
-            try:
-                response = await self.client.request("POST", "/tmsapi/orderApi/after-market-order", json=payload)
-                t2 = time.perf_counter_ns()
-            except (httpx.TimeoutException, httpx.ConnectTimeout) as exc:
-                raise UnknownOrderStateError(
-                    f"AMO submission timed out while waiting for TMS response for {parsed_side} {quantity} {sec.symbol} @ {price}. "
-                    "The order state is UNCERTAIN and may have reached the exchange. Run reconcile() to confirm.",
-                    symbol=sec.symbol,
-                    side=parsed_side,
-                    quantity=quantity,
-                    price=price,
-                    payload=payload,
-                    original_error=exc,
-                ) from exc
-            except (httpx.NetworkError, httpx.ConnectError) as exc:
-                raise UnknownOrderStateError(
-                    f"Network error during AMO submission for {parsed_side} {quantity} {sec.symbol} @ {price}. "
-                    "The order state is UNCERTAIN and may have reached the exchange. Run reconcile() to confirm.",
-                    symbol=sec.symbol,
-                    side=parsed_side,
-                    quantity=quantity,
-                    price=price,
-                    payload=payload,
-                    original_error=exc,
-                ) from exc
-
-            latency = LatencyMetrics(t0_prep_start_ns=t0, t1_send_start_ns=t1, t2_recv_done_ns=t2)
-            try:
-                body = response.json()
-                ok = response.status_code == 200 and str(body.get("status")) == "200"
-                message = body.get("message")
-                order_id = str(body.get("data")) if body.get("data") is not None else None
-            except Exception:
-                ok, message, order_id = False, response.text[:300], None
-
-            return OrderResult(
-                submitted=ok,
+            return await self.client.after_market_order(
                 side=parsed_side,
                 symbol=sec.symbol,
                 quantity=quantity,
                 price=price,
-                band=None,
-                message=message,
-                payload=payload,
-                exchange_order_id=order_id,
-                latency=latency,
-                order_mode="AMO",
+                dry_run=dry_run,
             )
 
         # NORMAL order path
