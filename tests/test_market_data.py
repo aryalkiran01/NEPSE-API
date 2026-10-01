@@ -18,8 +18,6 @@ import statistics
 import sys
 from datetime import datetime
 
-from nepse_client import NepseClient
-
 # ------------------------------------------------------------
 # CONFIG
 # ------------------------------------------------------------
@@ -595,6 +593,8 @@ def main():
 
     # ---------- client ----------
     try:
+        from nepse_client import NepseClient
+
         mkt = NepseClient()
         if not NEPSE_TLS_VERIFY:
             mkt.setTLSVerification(False)
