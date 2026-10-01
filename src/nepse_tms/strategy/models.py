@@ -35,6 +35,11 @@ class TriggerLeg:
     execution_id: Optional[str] = None
     exchange_order_id: Optional[str] = None
     requires_technical_signal: Optional[str] = None  # Optional "BUY" or "SELL" filter condition
+    volatility_mode: str = "FIXED"  # "FIXED" or "VOLATILITY_ADJUSTED"
+    atr_multiplier: Optional[float] = None
+    min_volume: Optional[float] = None  # Minimum volume filter gate
+    min_volume_ratio: Optional[float] = None  # Minimum ratio vs avg volume (e.g. 1.2 = 120%)
+    breakout_level: Optional[float] = None  # Optional breakout price level confirmation
     status: StrategyState = StrategyState.CREATED
 
     def to_dict(self) -> Dict[str, Any]:
@@ -56,6 +61,11 @@ class TriggerLeg:
             "execution_id": self.execution_id,
             "exchange_order_id": self.exchange_order_id,
             "requires_technical_signal": self.requires_technical_signal,
+            "volatility_mode": self.volatility_mode,
+            "atr_multiplier": self.atr_multiplier,
+            "min_volume": self.min_volume,
+            "min_volume_ratio": self.min_volume_ratio,
+            "breakout_level": self.breakout_level,
             "status": self.status.value if hasattr(self.status, "value") else str(self.status),
         }
 
@@ -91,6 +101,11 @@ class TriggerLeg:
             execution_id=data.get("execution_id"),
             exchange_order_id=data.get("exchange_order_id"),
             requires_technical_signal=data.get("requires_technical_signal"),
+            volatility_mode=str(data.get("volatility_mode", "FIXED")),
+            atr_multiplier=float(data["atr_multiplier"]) if data.get("atr_multiplier") is not None else None,
+            min_volume=float(data["min_volume"]) if data.get("min_volume") is not None else None,
+            min_volume_ratio=float(data["min_volume_ratio"]) if data.get("min_volume_ratio") is not None else None,
+            breakout_level=float(data["breakout_level"]) if data.get("breakout_level") is not None else None,
             status=st,
         )
 
@@ -107,6 +122,12 @@ class StrategyConfig:
     strategy_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     legs: List[TriggerLeg] = field(default_factory=list)
     oco_enabled: bool = True  # One-Cancels-the-Other application logic
+    volatility_mode: str = "FIXED"  # "FIXED" or "VOLATILITY_ADJUSTED"
+    atr_value: Optional[float] = None
+    min_net_rr: Optional[float] = None
+    end_of_session_cutoff: Optional[str] = None  # Configurable intraday cutoff (NPT HH:MM)
+    auto_cooldown_on_sl: bool = True
+    cooldown_duration_sec: float = 300.0  # 5 min cooldown after stop loss
     expires_at_ns: Optional[int] = None
     status: StrategyState = StrategyState.CREATED
 
@@ -118,6 +139,12 @@ class StrategyConfig:
             "entry_price": self.entry_price,
             "total_quantity": self.total_quantity,
             "oco_enabled": self.oco_enabled,
+            "volatility_mode": self.volatility_mode,
+            "atr_value": self.atr_value,
+            "min_net_rr": self.min_net_rr,
+            "end_of_session_cutoff": self.end_of_session_cutoff,
+            "auto_cooldown_on_sl": self.auto_cooldown_on_sl,
+            "cooldown_duration_sec": self.cooldown_duration_sec,
             "expires_at_ns": self.expires_at_ns,
             "status": self.status.value if hasattr(self.status, "value") else str(self.status),
             "legs": [leg.to_dict() for leg in self.legs],
@@ -136,6 +163,12 @@ class StrategyConfig:
             entry_price=float(data.get("entry_price", 0.0)),
             total_quantity=int(data.get("total_quantity", 0)),
             oco_enabled=bool(data.get("oco_enabled", True)),
+            volatility_mode=str(data.get("volatility_mode", "FIXED")),
+            atr_value=float(data["atr_value"]) if data.get("atr_value") is not None else None,
+            min_net_rr=float(data["min_net_rr"]) if data.get("min_net_rr") is not None else None,
+            end_of_session_cutoff=data.get("end_of_session_cutoff"),
+            auto_cooldown_on_sl=bool(data.get("auto_cooldown_on_sl", True)),
+            cooldown_duration_sec=float(data.get("cooldown_duration_sec", 300.0)),
             expires_at_ns=int(data["expires_at_ns"]) if data.get("expires_at_ns") is not None else None,
             status=st,
             legs=legs,

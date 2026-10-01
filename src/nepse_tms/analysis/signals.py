@@ -155,6 +155,62 @@ class TechnicalSignalService:
             ema = (p - ema) * multiplier + ema
         return round(ema, 2)
 
+    @staticmethod
+    def calculate_atr(
+        highs: List[float],
+        lows: List[float],
+        closes: List[float],
+        period: int = 14,
+    ) -> Optional[float]:
+        """
+        Calculate Average True Range (ATR) from High, Low, Close series.
+        Requires at least `period + 1` data points.
+        """
+        if len(highs) < period + 1 or len(lows) < period + 1 or len(closes) < period + 1:
+            return None
+
+        true_ranges: List[float] = []
+        for i in range(1, len(closes)):
+            h = highs[i]
+            l = lows[i]
+            prev_c = closes[i - 1]
+            tr = max(h - l, abs(h - prev_c), abs(l - prev_c))
+            true_ranges.append(tr)
+
+        if len(true_ranges) < period:
+            return None
+
+        # Wilder's Smoothing / RMA for ATR
+        atr = sum(true_ranges[:period]) / period
+        for tr in true_ranges[period:]:
+            atr = (atr * (period - 1) + tr) / period
+
+        return round(atr, 2)
+
+    @staticmethod
+    def calculate_atr_from_prices(prices: List[float], period: int = 14) -> Optional[float]:
+        """
+        Calculate approximate ATR from sequential price/tick series.
+        Uses sequential absolute price changes as true range approximation.
+        Requires at least `period + 1` observations.
+        """
+        if len(prices) < period + 1:
+            return None
+
+        true_ranges: List[float] = []
+        for i in range(1, len(prices)):
+            tr = abs(prices[i] - prices[i - 1])
+            true_ranges.append(tr)
+
+        if len(true_ranges) < period:
+            return None
+
+        atr = sum(true_ranges[:period]) / period
+        for tr in true_ranges[period:]:
+            atr = (atr * (period - 1) + tr) / period
+
+        return round(atr, 2)
+
     @classmethod
     def calculate_macd_full(cls, prices: List[float]) -> tuple[float, float, float, str]:
         """
