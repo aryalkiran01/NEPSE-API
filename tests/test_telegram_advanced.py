@@ -126,10 +126,10 @@ async def test_telegram_connect_and_disconnect() -> None:
     broker = PaperBroker()
     bot = TelegramControlBot(broker=broker)
 
-    # Test /connect
-    cmd_conn = parse_telegram_message("/connect MY_USER SECRET_PASS", chat_id="100", user_id="user_1")
+    # Test direct /tms credential setup
+    cmd_conn = parse_telegram_message("/tms 58 MY_USER SECRET_PASS", chat_id="100", user_id="user_1")
     resp_conn = await bot.process_command(cmd_conn)
-    assert "CONNECTED" in resp_conn
+    assert "Broker ID:</b> 58" in resp_conn
     assert "SECRET_PASS" not in resp_conn
 
     # Verify session

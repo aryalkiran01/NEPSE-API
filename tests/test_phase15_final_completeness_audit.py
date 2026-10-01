@@ -215,8 +215,8 @@ def test_trading_environment_modes() -> None:
     c_paper = TradingEnvironmentFactory.create_environment(TradingMode.PAPER)
     assert c_paper.is_live() is False
 
-    c_dry = TradingEnvironmentFactory.create_environment(TradingMode.DRY_RUN)
+    c_dry = TradingEnvironmentFactory.create_environment(TradingMode.DRY_RUN, tms_broker_id=58)
     assert c_dry.is_live() is False
 
-    c_live = TradingEnvironmentFactory.create_environment(TradingMode.LIVE)
+    c_live = TradingEnvironmentFactory.create_environment(TradingMode.LIVE, tms_broker_id=58)
     assert c_live.is_live() is True

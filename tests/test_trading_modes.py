@@ -47,6 +47,7 @@ def test_same_strategy_and_risk_engine_across_all_modes() -> None:
 
     dry_env = TradingEnvironmentFactory.create_environment(
         mode=TradingMode.DRY_RUN,
+        tms_broker_id=58,
         strategy_engine=shared_strategy_engine,
         risk_engine=shared_risk_engine,
     )
@@ -56,6 +57,7 @@ def test_same_strategy_and_risk_engine_across_all_modes() -> None:
 
     live_env = TradingEnvironmentFactory.create_environment(
         mode=TradingMode.LIVE,
+        tms_broker_id=58,
         strategy_engine=shared_strategy_engine,
         risk_engine=shared_risk_engine,
     )
