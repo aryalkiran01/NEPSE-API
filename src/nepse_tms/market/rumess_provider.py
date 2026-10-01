@@ -52,6 +52,46 @@ class RumessMarketDataProvider(MarketDataProvider):
         self._latest_indices: List[Dict[str, Any]] = []
         self._latest_market_status: Optional[Dict[str, Any]] = None
         self._latest_observation_time: Optional[str] = None
+        self._daemon_proc: Optional[asyncio.subprocess.Process] = None
+        self._daemon_lock = asyncio.Lock()
+
+    async def _ensure_daemon(self) -> Optional[asyncio.subprocess.Process]:
+        if not BRIDGE_SCRIPT_PATH.exists():
+            return None
+        if self._daemon_proc is not None and self._daemon_proc.returncode is None:
+            return self._daemon_proc
+        try:
+            cwd = str(Path(__file__).parent.parent.parent.parent)
+            self._daemon_proc = await asyncio.create_subprocess_exec(
+                self.node_binary,
+                str(BRIDGE_SCRIPT_PATH),
+                "--daemon",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=cwd,
+            )
+            return self._daemon_proc
+        except Exception as exc:
+            logger.debug("Could not spawn rumess daemon subprocess: %s", exc)
+            self._daemon_proc = None
+            return None
+
+    async def _close_daemon(self) -> None:
+        if self._daemon_proc is not None:
+            proc = self._daemon_proc
+            self._daemon_proc = None
+            try:
+                if proc.stdin and not proc.stdin.is_closing():
+                    proc.stdin.write(b'{"cmd":"exit"}\n')
+                    await proc.stdin.drain()
+                    proc.stdin.close()
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
     async def subscribe(self, symbols: Iterable[str] | str) -> None:
         if isinstance(symbols, str):
@@ -67,13 +107,42 @@ class RumessMarketDataProvider(MarketDataProvider):
 
     async def fetch_live_items(self) -> List[Dict[str, Any]]:
         """
-        Invoke rumess_bridge.js via Node subprocess to fetch live NEPSE market items and metadata.
+        Invoke rumess_bridge.js via persistent daemon or Node subprocess to fetch live NEPSE market items and metadata.
         """
         if not BRIDGE_SCRIPT_PATH.exists():
             logger.error("rumess_bridge.js not found at %s", BRIDGE_SCRIPT_PATH)
             self.record_failure()
             return []
 
+        # Try daemon mode first for lowest latency and persistence
+        async with self._daemon_lock:
+            proc = await self._ensure_daemon()
+            if proc and proc.stdin and proc.stdout and proc.returncode is None:
+                try:
+                    req = json.dumps({"cmd": "live-full"}) + "\n"
+                    proc.stdin.write(req.encode("utf-8"))
+                    await proc.stdin.drain()
+                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=15.0)
+                    if line:
+                        data = json.loads(line.decode("utf-8"))
+                        if isinstance(data, dict):
+                            self._latest_summary = data.get("summary")
+                            self._latest_indices = data.get("indices") or []
+                            self._latest_market_status = data.get("marketStatus")
+                            items = data.get("items") or []
+                            if isinstance(items, list) and items:
+                                self.record_success()
+                                return [x for x in items if isinstance(x, dict)]
+                        elif isinstance(data, list):
+                            items = [x for x in data if isinstance(x, dict)]
+                            if items:
+                                self.record_success()
+                                return items
+                except Exception as exc:
+                    logger.debug("Daemon query failed, restarting daemon: %s", exc)
+                    await self._close_daemon()
+
+        # Fallback to one-shot subprocess invocation
         try:
             proc = await asyncio.create_subprocess_exec(
                 self.node_binary,
@@ -116,6 +185,7 @@ class RumessMarketDataProvider(MarketDataProvider):
         """Record a successful data fetch."""
         self.consecutive_failures = 0
         self.last_success_ns = time.perf_counter_ns()
+        self.cache.record_feed_tick(self.last_success_ns)
 
     def record_failure(self) -> None:
         """Record a failed data fetch attempt."""
@@ -388,6 +458,7 @@ class RumessMarketDataProvider(MarketDataProvider):
             except asyncio.CancelledError:
                 pass
             self._task = None
+        await self._close_daemon()
 
     async def get_price_history(self, symbol: str, count: int = 50) -> List[float]:
         """

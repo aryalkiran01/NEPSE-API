@@ -96,8 +96,15 @@ class HotPathExecutionEngine:
             return record
 
         # 2. Risk Engine Validation
-        free_qty = await self.broker.get_free_quantity(intent.symbol)
-        sec = await self.broker.get_security(intent.symbol)
+        try:
+            free_qty = await self.broker.get_free_quantity(intent.symbol, use_cache=True)
+        except TypeError:
+            free_qty = await self.broker.get_free_quantity(intent.symbol)
+
+        try:
+            sec = await self.broker.get_security(intent.symbol, use_cache=True)
+        except TypeError:
+            sec = await self.broker.get_security(intent.symbol)
 
         risk_res = self.risk_engine.validate_intent(
             intent=intent,

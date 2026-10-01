@@ -100,7 +100,7 @@ class PaperBroker(AsyncBroker):
             rows = [h for h in rows if h.total_quantity > 0]
         return rows
 
-    async def get_free_quantity(self, symbol: str) -> float:
+    async def get_free_quantity(self, symbol: str, *, use_cache: bool = False) -> float:
         h = self._holdings.get(symbol.strip().upper())
         return h.free_quantity if h else 0.0
 
@@ -110,7 +110,7 @@ class PaperBroker(AsyncBroker):
             return [o for o in self._orders if o.symbol.upper() == want]
         return list(self._orders)
 
-    async def get_security(self, symbol: str) -> Security:
+    async def get_security(self, symbol: str, *, use_cache: bool = False) -> Security:
         symbol = symbol.strip().upper()
         if symbol in self._securities:
             return self._securities[symbol]
@@ -127,7 +127,7 @@ class PaperBroker(AsyncBroker):
             name=f"Paper {symbol}",
         )
 
-    async def get_price_band(self, symbol: str) -> PriceBand:
+    async def get_price_band(self, symbol: str, *, use_cache: bool = False) -> PriceBand:
         return PriceBand(ltp=1000.0, low=900.0, high=1100.0, percent=10.0, tick_size=0.1)
 
     async def get_ltp(self, symbol: str) -> float:

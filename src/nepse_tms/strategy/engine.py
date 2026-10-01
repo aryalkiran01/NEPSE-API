@@ -9,7 +9,7 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Set
 
-from nepse_tms.market.events import PriceEvent
+from nepse_tms.market.events import MAX_PRICE_AGE_MS, PriceEvent
 from nepse_tms.strategy.enums import StrategyState, TriggerType
 from nepse_tms.strategy.models import ExecutionIntent, StrategyConfig, TriggerLeg
 from nepse_tms.strategy.state_machine import StrategyStateMachine
@@ -30,7 +30,7 @@ class StrategyEngine:
     Duplicate execution is strictly prevented using strategy_id, leg_id, and execution_id.
     """
 
-    def __init__(self, max_price_age_ms: float = 5000.0) -> None:
+    def __init__(self, max_price_age_ms: float = MAX_PRICE_AGE_MS) -> None:
         self.max_price_age_ms = max_price_age_ms
         self.strategies: Dict[str, StrategyConfig] = {}
         self._execution_history: Set[str] = set()

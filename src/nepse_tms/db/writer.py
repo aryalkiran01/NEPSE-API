@@ -38,6 +38,8 @@ class AsyncDatabaseWriter:
 
     def __init__(self, db: Database) -> None:
         self.db = db
+        self.write_failure_count = 0
+        self.critical_failure_count = 0
 
     # -----------------------------------------------------------------
     # Users

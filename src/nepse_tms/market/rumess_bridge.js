@@ -21,6 +21,61 @@ async function main() {
         }
         const mode = process.argv[2];
 
+        if (mode === '--daemon' || mode === '--interactive') {
+            const readline = require('readline');
+            const rl = readline.createInterface({
+                input: process.stdin,
+                output: process.stdout,
+                terminal: false
+            });
+
+            rl.on('line', async (line) => {
+                const trimmed = line.trim();
+                if (!trimmed) return;
+                try {
+                    let req = {};
+                    try { req = JSON.parse(trimmed); } catch (e) { req = { cmd: trimmed }; }
+                    const cmd = req.cmd || req.mode || 'live-full';
+
+                    if (cmd === 'ping') {
+                        console.log(JSON.stringify({ status: 'ok', pong: true }));
+                    } else if (cmd === 'live-full' || cmd === 'live-all') {
+                        let status = null, indices = [], summary = null, items = [];
+                        try { status = await nepse.getMarketStatus(); } catch (e) {}
+                        try { indices = await nepse.getNepseIndex(); } catch (e) {}
+                        try { summary = await nepse.getMarketSummary(); } catch (e) {}
+                        try {
+                            const live = await nepse.getLiveMarket();
+                            if (Array.isArray(live) && live.length > 0) items = live;
+                        } catch (e) {}
+                        if (!items.length) {
+                            try {
+                                const today = await nepse.getTodaysPriceVolumeHistory({ page: 0, size: 500 });
+                                if (today && Array.isArray(today.content) && today.content.length > 0) items = today.content;
+                            } catch (e) {}
+                        }
+                        console.log(JSON.stringify({ marketStatus: status, indices, summary, items }));
+                    } else if (cmd === 'history') {
+                        const symbol = (req.symbol || '').toUpperCase().trim();
+                        const size = req.size || 100;
+                        const idMap = await nepse.getSecuritySymbolIdKeymap();
+                        const secId = idMap.get(symbol);
+                        if (!secId) {
+                            console.log(JSON.stringify({ error: `Security symbol ${symbol} not found` }));
+                        } else {
+                            const data = await nepse.requestGETAPI(`/api/nots/market/security/price/${secId}?size=${size}`);
+                            console.log(JSON.stringify(data));
+                        }
+                    } else {
+                        console.log(JSON.stringify({ error: `Unknown daemon command: ${cmd}` }));
+                    }
+                } catch (err) {
+                    console.log(JSON.stringify({ error: err.message || String(err) }));
+                }
+            });
+            return;
+        }
+
         if (mode === '--history') {
             const symbol = (process.argv[3] || '').toUpperCase().trim();
             const size = process.argv[4] || 100;

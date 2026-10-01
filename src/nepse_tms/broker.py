@@ -107,7 +107,7 @@ class Broker(ABC):
         """Fetch depository holdings."""
 
     @abstractmethod
-    def get_free_quantity(self, symbol: str) -> float:
+    def get_free_quantity(self, symbol: str, *, use_cache: bool = False) -> float:
         """Fetch free (sellable) quantity for a symbol."""
 
     @abstractmethod
@@ -115,11 +115,11 @@ class Broker(ABC):
         """Fetch recent order book rows."""
 
     @abstractmethod
-    def get_security(self, symbol: str) -> Security:
+    def get_security(self, symbol: str, *, use_cache: bool = False) -> Security:
         """Fetch security metadata with exact symbol matching."""
 
     @abstractmethod
-    def get_price_band(self, symbol: str) -> PriceBand:
+    def get_price_band(self, symbol: str, *, use_cache: bool = False) -> PriceBand:
         """Fetch live trading price band."""
 
     @abstractmethod
@@ -186,6 +186,11 @@ class TmsBroker(Broker):
         self.client = client or TmsClient(
             self.base_url, timeout=timeout, transport=transport
         )
+        self._holdings_cache: dict[str, Holding] = {}
+        self._holdings_cache_ts: float = 0.0
+        self._security_cache: dict[str, Security] = {}
+        self._price_band_cache: dict[str, PriceBand] = {}
+        self._price_band_cache_ts: dict[str, float] = {}
 
     # ------------------------------------------------------------- Session / Auth
 
@@ -264,7 +269,10 @@ class TmsBroker(Broker):
 
     def get_positions(self, *, held_only: bool = True) -> list[Holding]:
         try:
-            return self.client.holdings(held_only=held_only)
+            holdings = self.client.holdings(held_only=held_only)
+            self._holdings_cache = {h.symbol.upper(): h for h in holdings}
+            self._holdings_cache_ts = time.time()
+            return holdings
         except AuthenticationError:
             raise
         except httpx.TimeoutException as exc:
@@ -272,9 +280,24 @@ class TmsBroker(Broker):
         except httpx.NetworkError as exc:
             raise BrokerConnectionError(f"Network failure querying holdings: {exc}") from exc
 
-    def get_free_quantity(self, symbol: str) -> float:
+    def get_free_quantity(self, symbol: str, *, use_cache: bool = False) -> float:
+        sym_clean = symbol.strip().upper()
+        if sym_clean in self._holdings_cache:
+            return self._holdings_cache[sym_clean].free_quantity
+        if use_cache and bool(self._holdings_cache):
+            return 0.0
         try:
-            return self.client.free_quantity(symbol)
+            fq = self.client.free_quantity(symbol)
+            if sym_clean in self._holdings_cache:
+                h = self._holdings_cache[sym_clean]
+                self._holdings_cache[sym_clean] = Holding(
+                    symbol=h.symbol,
+                    total_quantity=h.total_quantity,
+                    free_quantity=fq,
+                    isin=h.isin,
+                    raw=h.raw,
+                )
+            return fq
         except AuthenticationError:
             raise
         except httpx.TimeoutException as exc:
@@ -292,9 +315,14 @@ class TmsBroker(Broker):
         except httpx.NetworkError as exc:
             raise BrokerConnectionError(f"Network failure querying order book: {exc}") from exc
 
-    def get_security(self, symbol: str) -> Security:
+    def get_security(self, symbol: str, *, use_cache: bool = False) -> Security:
+        sym_clean = symbol.strip().upper()
+        if use_cache and sym_clean in self._security_cache:
+            return self._security_cache[sym_clean]
         try:
-            return self.client.security(symbol)
+            sec = self.client.security(symbol)
+            self._security_cache[sym_clean] = sec
+            return sec
         except SecurityNotFound:
             raise
         except AuthenticationError:
@@ -304,9 +332,16 @@ class TmsBroker(Broker):
         except httpx.NetworkError as exc:
             raise BrokerConnectionError(f"Network failure during security lookup: {exc}") from exc
 
-    def get_price_band(self, symbol: str) -> PriceBand:
+    def get_price_band(self, symbol: str, *, use_cache: bool = False) -> PriceBand:
+        sym_clean = symbol.strip().upper()
+        if use_cache and sym_clean in self._price_band_cache:
+            if time.time() - self._price_band_cache_ts.get(sym_clean, 0.0) < 10.0:
+                return self._price_band_cache[sym_clean]
         try:
-            return self.client.price_band(symbol)
+            band = self.client.price_band(symbol)
+            self._price_band_cache[sym_clean] = band
+            self._price_band_cache_ts[sym_clean] = time.time()
+            return band
         except (SecurityNotFound, StalePrice, AuthenticationError):
             raise
         except httpx.TimeoutException as exc:
@@ -489,7 +524,7 @@ class TmsBroker(Broker):
             )
 
         # NORMAL order path
-        band = self.get_price_band(sec.symbol) if check_band else None
+        band = self.get_price_band(sec.symbol, use_cache=True) if check_band else None
 
         problems = []
 
@@ -512,7 +547,7 @@ class TmsBroker(Broker):
 
         # Free quantity validation on SELL
         if parsed_side is Side.SELL:
-            free = self.get_free_quantity(sec.symbol)
+            free = self.get_free_quantity(sec.symbol, use_cache=True)
             if quantity > free:
                 problems.append(
                     f"only {free:.0f} free {sec.symbol} available to sell"
@@ -732,7 +767,7 @@ class AsyncBroker(ABC):
         """Fetch depository holdings."""
 
     @abstractmethod
-    async def get_free_quantity(self, symbol: str) -> float:
+    async def get_free_quantity(self, symbol: str, *, use_cache: bool = False) -> float:
         """Fetch free (sellable) quantity for a symbol."""
 
     @abstractmethod
@@ -740,11 +775,11 @@ class AsyncBroker(ABC):
         """Fetch recent order book rows."""
 
     @abstractmethod
-    async def get_security(self, symbol: str) -> Security:
+    async def get_security(self, symbol: str, *, use_cache: bool = False) -> Security:
         """Fetch security metadata with exact symbol matching."""
 
     @abstractmethod
-    async def get_price_band(self, symbol: str) -> PriceBand:
+    async def get_price_band(self, symbol: str, *, use_cache: bool = False) -> PriceBand:
         """Fetch live trading price band."""
 
     @abstractmethod
@@ -799,6 +834,11 @@ class TmsAsyncBroker(AsyncBroker):
         self.client = client or TmsAsyncClient(
             self.base_url, timeout=timeout, transport=transport
         )
+        self._holdings_cache: dict[str, Holding] = {}
+        self._holdings_cache_ts: float = 0.0
+        self._security_cache: dict[str, Security] = {}
+        self._price_band_cache: dict[str, PriceBand] = {}
+        self._price_band_cache_ts: dict[str, float] = {}
 
     # ------------------------------------------------------------ Session / Auth
 
@@ -878,7 +918,10 @@ class TmsAsyncBroker(AsyncBroker):
 
     async def get_positions(self, *, held_only: bool = True) -> list[Holding]:
         try:
-            return await self.client.holdings(held_only=held_only)
+            holdings = await self.client.holdings(held_only=held_only)
+            self._holdings_cache = {h.symbol.upper(): h for h in holdings}
+            self._holdings_cache_ts = time.time()
+            return holdings
         except AuthenticationError:
             raise
         except httpx.TimeoutException as exc:
@@ -886,9 +929,24 @@ class TmsAsyncBroker(AsyncBroker):
         except httpx.NetworkError as exc:
             raise BrokerConnectionError(f"Network failure querying holdings: {exc}") from exc
 
-    async def get_free_quantity(self, symbol: str) -> float:
+    async def get_free_quantity(self, symbol: str, *, use_cache: bool = False) -> float:
+        sym_clean = symbol.strip().upper()
+        if sym_clean in self._holdings_cache:
+            return self._holdings_cache[sym_clean].free_quantity
+        if use_cache and bool(self._holdings_cache):
+            return 0.0
         try:
-            return await self.client.free_quantity(symbol)
+            fq = await self.client.free_quantity(symbol)
+            if sym_clean in self._holdings_cache:
+                h = self._holdings_cache[sym_clean]
+                self._holdings_cache[sym_clean] = Holding(
+                    symbol=h.symbol,
+                    total_quantity=h.total_quantity,
+                    free_quantity=fq,
+                    isin=h.isin,
+                    raw=h.raw,
+                )
+            return fq
         except AuthenticationError:
             raise
         except httpx.TimeoutException as exc:
@@ -906,9 +964,14 @@ class TmsAsyncBroker(AsyncBroker):
         except httpx.NetworkError as exc:
             raise BrokerConnectionError(f"Network failure querying order book: {exc}") from exc
 
-    async def get_security(self, symbol: str) -> Security:
+    async def get_security(self, symbol: str, *, use_cache: bool = False) -> Security:
+        sym_clean = symbol.strip().upper()
+        if use_cache and sym_clean in self._security_cache:
+            return self._security_cache[sym_clean]
         try:
-            return await self.client.security(symbol)
+            sec = await self.client.security(symbol)
+            self._security_cache[sym_clean] = sec
+            return sec
         except SecurityNotFound:
             raise
         except AuthenticationError:
@@ -918,9 +981,16 @@ class TmsAsyncBroker(AsyncBroker):
         except httpx.NetworkError as exc:
             raise BrokerConnectionError(f"Network failure during security lookup: {exc}") from exc
 
-    async def get_price_band(self, symbol: str) -> PriceBand:
+    async def get_price_band(self, symbol: str, *, use_cache: bool = False) -> PriceBand:
+        sym_clean = symbol.strip().upper()
+        if use_cache and sym_clean in self._price_band_cache:
+            if time.time() - self._price_band_cache_ts.get(sym_clean, 0.0) < 10.0:
+                return self._price_band_cache[sym_clean]
         try:
-            return await self.client.price_band(symbol)
+            band = await self.client.price_band(symbol)
+            self._price_band_cache[sym_clean] = band
+            self._price_band_cache_ts[sym_clean] = time.time()
+            return band
         except (SecurityNotFound, StalePrice, AuthenticationError):
             raise
         except httpx.TimeoutException as exc:
@@ -988,7 +1058,7 @@ class TmsAsyncBroker(AsyncBroker):
         if price <= 0:
             raise InvalidPriceError("price must be positive", problems=["price <= 0"])
 
-        sec = await self.get_security(symbol)
+        sec = await self.get_security(symbol, use_cache=True)
 
         if is_amo:
             problems: list[str] = []
@@ -1014,7 +1084,7 @@ class TmsAsyncBroker(AsyncBroker):
                 problems.append(f"quantity exceeds the maximum {sec.max_quantity}")
 
             if parsed_side is Side.SELL:
-                free = await self.get_free_quantity(sec.symbol)
+                free = await self.get_free_quantity(sec.symbol, use_cache=True)
                 if quantity > free:
                     problems.append(
                         f"only {free:.0f} free {sec.symbol} available to sell"
@@ -1050,7 +1120,7 @@ class TmsAsyncBroker(AsyncBroker):
             )
 
         # NORMAL order path
-        band = await self.get_price_band(sec.symbol) if check_band else None
+        band = await self.get_price_band(sec.symbol, use_cache=True) if check_band else None
 
         problems = []
 
@@ -1070,7 +1140,7 @@ class TmsAsyncBroker(AsyncBroker):
                 )
 
         if parsed_side is Side.SELL:
-            free = await self.get_free_quantity(sec.symbol)
+            free = await self.get_free_quantity(sec.symbol, use_cache=True)
             if quantity > free:
                 problems.append(
                     f"only {free:.0f} free {sec.symbol} available to sell"

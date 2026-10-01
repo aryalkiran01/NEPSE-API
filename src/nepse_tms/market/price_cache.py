@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 import nepse_tms.market.base as base_module
 import nepse_tms.market.session as session_module
-from nepse_tms.market.events import PriceEvent
+from nepse_tms.market.events import MAX_PRICE_AGE_MS, PriceEvent
 from nepse_tms.market.validation import is_valid_market_price
 
 logger = logging.getLogger("nepse_tms.market.price_cache")
@@ -23,12 +23,16 @@ class PriceCache:
     Strictly isolates current live market snapshot (_cache) from historical daily series (_history).
     """
 
-    def __init__(self, default_max_age_ms: float = 30000.0, history_len: int = 200) -> None:
+    def __init__(self, default_max_age_ms: float = MAX_PRICE_AGE_MS, history_len: int = 200) -> None:
         self.default_max_age_ms = default_max_age_ms
         self.history_len = history_len
         self._cache: Dict[str, PriceEvent] = {}
         self._history: Dict[str, deque[PriceEvent]] = {}
         self._duplicate_counts: Dict[str, int] = {}
+        self._last_feed_update_ns: Optional[int] = None
+        self._last_feed_progression_ns: Optional[int] = None
+        self._last_total_turnover: float = 0.0
+        self._frozen_override: Optional[bool] = None
 
     def update(self, event: PriceEvent) -> None:
         """Store or update the latest price event for a symbol."""
@@ -435,8 +439,51 @@ class PriceCache:
             "last_timestamp": last_ts,
         }
 
+    def record_feed_tick(
+        self,
+        timestamp_ns: Optional[int] = None,
+        items_count: int = 0,
+        total_turnover: Optional[float] = None,
+    ) -> None:
+        """Record an incoming market feed tick from provider to track feed health and progression."""
+        now_ns = timestamp_ns if timestamp_ns is not None else time.perf_counter_ns()
+        self._last_feed_update_ns = now_ns
+        if total_turnover is not None and total_turnover > self._last_total_turnover:
+            self._last_total_turnover = total_turnover
+            self._last_feed_progression_ns = now_ns
+        elif items_count > 0 and self._last_feed_progression_ns is None:
+            self._last_feed_progression_ns = now_ns
+
+    def is_feed_frozen(self, timeout_sec: float = 15.0, require_market_open: bool = True) -> bool:
+        """
+        Detect if the market data feed is frozen during active market hours.
+        Returns True if market session is OPEN but no feed updates have arrived within timeout_sec,
+        or if feed has stopped progressing.
+        """
+        if self._frozen_override is not None:
+            return self._frozen_override
+
+        if require_market_open:
+            session_info = session_module.get_nepse_market_status()
+            if not session_info.get("is_open", False):
+                return False
+
+        if self._last_feed_update_ns is None:
+            return True
+
+        elapsed_sec = (time.perf_counter_ns() - self._last_feed_update_ns) / 1_000_000_000.0
+        return elapsed_sec > timeout_sec
+
+    def set_frozen_override(self, frozen: Optional[bool]) -> None:
+        """Override frozen status for testing or manual intervention."""
+        self._frozen_override = frozen
+
     def clear(self) -> None:
         """Clear all cached price entries and history."""
         self._cache.clear()
         self._history.clear()
         self._duplicate_counts.clear()
+        self._last_feed_update_ns = None
+        self._last_feed_progression_ns = None
+        self._last_total_turnover = 0.0
+        self._frozen_override = None

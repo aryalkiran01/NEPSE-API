@@ -97,7 +97,9 @@ class TradingService:
         self.state_store = DatabaseStateStore(self.db, self.db_writer)
 
         self.strategy_engine = StrategyEngine()
-        self.risk_engine = RiskEngine()
+        self.risk_engine = RiskEngine(db_path=self.db_path)
+        if self.mode == TradingMode.LIVE:
+            self.risk_engine.config.enforce_market_hours = True
         self.trade_ledger = TradeLedger()
 
         # Build environment container (Market Provider & Broker)

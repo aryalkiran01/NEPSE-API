@@ -272,10 +272,10 @@ class OutageBroker(AsyncBroker):
     async def is_authenticated(self): return True
     async def get_account(self): return Account(client_id=1, user_id=1, member_code="35", display_name="OUTAGE")
     async def get_positions(self, held_only=True): return []
-    async def get_free_quantity(self, symbol): return 1000.0
+    async def get_free_quantity(self, symbol, **kwargs): return 1000.0
     async def get_orders(self, symbol=None): return []
-    async def get_security(self, symbol): return Security(symbol=symbol, id=1, exchange_security_id=1, isin="NPE", tick_size=0.1, board_lot=1, max_quantity=10000, dpr_low=100.0, dpr_high=1000.0)
-    async def get_price_band(self, symbol): return PriceBand(ltp=500.0, low=450.0, high=550.0, percent=10.0, tick_size=0.1)
+    async def get_security(self, symbol, **kwargs): return Security(symbol=symbol, id=1, exchange_security_id=1, isin="NPE", tick_size=0.1, board_lot=1, max_quantity=10000, dpr_low=100.0, dpr_high=1000.0)
+    async def get_price_band(self, symbol, **kwargs): return PriceBand(ltp=500.0, low=450.0, high=550.0, percent=10.0, tick_size=0.1)
     async def get_ltp(self, symbol): return 500.0
     async def cancel_order(self, exchange_order_id): return True
     async def reconcile(self): return None

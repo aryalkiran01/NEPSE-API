@@ -71,17 +71,17 @@ class DryRunBrokerWrapper(AsyncBroker):
     async def get_positions(self, *, held_only: bool = True) -> list[Holding]:
         return await self.inner_broker.get_positions(held_only=held_only)
 
-    async def get_free_quantity(self, symbol: str) -> float:
-        return await self.inner_broker.get_free_quantity(symbol)
+    async def get_free_quantity(self, symbol: str, *, use_cache: bool = False) -> float:
+        return await self.inner_broker.get_free_quantity(symbol, use_cache=use_cache)
 
     async def get_orders(self, symbol: str | None = None) -> list[Order]:
         return await self.inner_broker.get_orders(symbol)
 
-    async def get_security(self, symbol: str) -> Security:
-        return await self.inner_broker.get_security(symbol)
+    async def get_security(self, symbol: str, *, use_cache: bool = False) -> Security:
+        return await self.inner_broker.get_security(symbol, use_cache=use_cache)
 
-    async def get_price_band(self, symbol: str) -> PriceBand:
-        return await self.inner_broker.get_price_band(symbol)
+    async def get_price_band(self, symbol: str, *, use_cache: bool = False) -> PriceBand:
+        return await self.inner_broker.get_price_band(symbol, use_cache=use_cache)
 
     async def get_ltp(self, symbol: str) -> float:
         return await self.inner_broker.get_ltp(symbol)
@@ -162,7 +162,7 @@ class TradingEnvironmentFactory:
 
     @staticmethod
     def create_environment(
-        mode: TradingMode | str,
+        mode: TradingMode | str = TradingMode.PAPER,
         tms_base_url: Optional[str] = None,
         tms_broker_id: Optional[Union[str, int]] = None,
         replay_events: Optional[list] = None,
@@ -213,6 +213,7 @@ class TradingEnvironmentFactory:
             m_provider = market_provider or _get_default_provider()
 
         elif parsed_mode == TradingMode.LIVE:
+            risk_eng.config.enforce_market_hours = True
             b_broker = broker or (
                 TmsAsyncBroker(base_url=resolved_tms_url) if resolved_tms_url else PaperBroker()
             )

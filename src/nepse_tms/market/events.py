@@ -9,6 +9,9 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 
+MAX_PRICE_AGE_MS: float = 1000.0
+
+
 @dataclass(frozen=True)
 class PriceEvent:
     """
@@ -49,8 +52,8 @@ class PriceEvent:
         """Milliseconds elapsed since event creation."""
         return self.age_ns / 1_000_000.0
 
-    def is_stale(self, max_age_ms: float = 5000.0) -> bool:
-        """True if the price event exceeds the maximum allowable age or is explicitly marked stale/invalid."""
+    def is_stale(self, max_age_ms: float = MAX_PRICE_AGE_MS) -> bool:
+        """True if the price event exceeds the maximum allowable age (1000ms) or is explicitly marked stale/invalid."""
         if self.is_stale_flag is True or self.data_quality in (
             "PREVIOUS_SESSION",
             "CACHED_FALLBACK",

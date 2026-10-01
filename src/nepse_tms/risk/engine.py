@@ -10,8 +10,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set
 from datetime import datetime
 
-from nepse_tms.market.events import PriceEvent
-from nepse_tms.market.session import is_nepse_open
+from nepse_tms.market.events import MAX_PRICE_AGE_MS, PriceEvent
+from nepse_tms.market.session import get_nepse_market_status, is_nepse_open
 from nepse_tms.models import Side
 from nepse_tms.risk.circuit_breaker import CircuitBreaker
 from nepse_tms.risk.enums import KillSwitchState
@@ -36,17 +36,18 @@ class RiskCheckResult:
 
 @dataclass
 class RiskConfig:
-    """Risk parameters and thresholds."""
+    """Risk parameters and thresholds aligned with Technical Architecture Spec v1.0."""
 
     automation_enabled: bool = True
     market_open: bool = True
     enforce_market_hours: bool = False
-    max_price_age_ms: float = 5000.0
-    max_order_value: float = 1_000_000.0
-    max_daily_loss: float = 50_000.0
-    max_trades_per_day: int = 100
+    max_price_age_ms: float = MAX_PRICE_AGE_MS  # 1000.0 ms
+    max_order_value: float = 100_000.0          # Rs 100,000 max order value
+    max_daily_loss: float = 5_000.0             # Rs 5,000 max daily loss
+    max_trades_per_day: int = 20                # 20 max trades per day
     circuit_breaker_failures: int = 5
     circuit_breaker_window_sec: float = 60.0
+    feed_frozen_timeout_sec: float = 15.0
 
 
 
@@ -57,14 +58,19 @@ class RiskEngine:
     RULE: No automated order may reach the broker without passing all 15 risk checks.
     """
 
-    def __init__(self, config: RiskConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: RiskConfig | None = None,
+        reservation_manager: QuantityReservationManager | None = None,
+        db_path: str | Path | None = None,
+    ) -> None:
         self.config = config or RiskConfig()
         self.kill_switch_state = KillSwitchState.ENABLED
         self.circuit_breaker = CircuitBreaker(
             failure_threshold=self.config.circuit_breaker_failures,
             window_seconds=self.config.circuit_breaker_window_sec,
         )
-        self.reservation_manager = QuantityReservationManager()
+        self.reservation_manager = reservation_manager or QuantityReservationManager(db_path=db_path)
         self.tms_connection_healthy = True
         self.valid_symbols: Set[str] = set()
 
@@ -74,11 +80,18 @@ class RiskEngine:
         self.executed_intents: Set[str] = set()
         self.automation_disable_reason: Optional[str] = None
         self.market_data_fresh: bool = True
+        self.feed_frozen: bool = False
         self.database_healthy: bool = True
 
     @property
     def automation_enabled(self) -> bool:
-        return self.config.automation_enabled and self.market_data_fresh and self.database_healthy and self.tms_connection_healthy
+        return (
+            self.config.automation_enabled
+            and self.market_data_fresh
+            and not self.feed_frozen
+            and self.database_healthy
+            and self.tms_connection_healthy
+        )
 
     @automation_enabled.setter
     def automation_enabled(self, val: bool) -> None:
@@ -111,11 +124,15 @@ class RiskEngine:
             self.current_daily_loss += loss_amount
 
     def is_market_open(self, dt: Optional[datetime] = None) -> bool:
-        """Check if market is open based on config and centralized session status."""
+        """Check if market is open based on config and centralized session status (fails closed)."""
         if not self.config.market_open:
             return False
         if self.config.enforce_market_hours:
-            return is_nepse_open(dt)
+            try:
+                return is_nepse_open(dt)
+            except Exception as exc:
+                logger.error("Error evaluating market hours: %s (failing closed)", exc)
+                return False
         return True
 
     def validate_intent(
@@ -126,6 +143,7 @@ class RiskEngine:
         free_quantity: float,
         board_lot: int = 1,
         max_allowed_qty: int = 100000,
+        feed_frozen: bool = False,
     ) -> RiskCheckResult:
         """
         Evaluate all 15 risk checks deterministically.
@@ -148,10 +166,11 @@ class RiskEngine:
         if not self.is_market_open():
             failed.append("MARKET_CLOSED")
 
-
-        # 5. Market data fresh
+        # 5. Market data fresh & not frozen
         if price_event.is_stale(self.config.max_price_age_ms):
             failed.append(f"STALE_MARKET_DATA ({price_event.age_ms:.2f}ms)")
+        if feed_frozen or self.feed_frozen:
+            failed.append("FROZEN_MARKET_FEED")
 
         # 6. TMS connection healthy
         if not self.tms_connection_healthy:
@@ -297,7 +316,9 @@ class RiskEngine:
         if not self.tms_connection_healthy:
             failed.append("TMS_CONNECTION_UNHEALTHY")
 
-        # 6. Market data fresh (enforced for NORMAL live trading; for AMO outside hours market feeds may be inactive)
+        # 6. Market data fresh / feed not frozen
+        if not is_amo and self.feed_frozen:
+            failed.append("FROZEN_MARKET_FEED")
         if not is_amo and price_event and price_event.is_stale(self.config.max_price_age_ms):
             failed.append(f"MARKET_DATA_STALE ({price_event.age_ms:.2f}ms)")
 
