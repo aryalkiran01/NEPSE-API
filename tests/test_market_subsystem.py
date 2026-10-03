@@ -206,3 +206,14 @@ async def test_rumess_market_data_provider_basic():
     assert symbols["NABIL"] == 510.0
 
     await provider.stop()
+
+
+def test_rumess_provider_init_without_current_event_loop():
+    old_policy = asyncio.get_event_loop_policy()
+    asyncio.set_event_loop_policy(asyncio.DefaultEventLoopPolicy())
+    try:
+        asyncio.set_event_loop(None)
+        provider = RumessMarketDataProvider()
+        assert provider._daemon_lock is None
+    finally:
+        asyncio.set_event_loop_policy(old_policy)
