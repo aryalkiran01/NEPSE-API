@@ -29,15 +29,21 @@ async function main() {
                 terminal: false
             });
 
+            rl.on('close', () => {
+                process.exit(0);
+            });
+
             rl.on('line', async (line) => {
                 const trimmed = line.trim();
                 if (!trimmed) return;
                 try {
                     let req = {};
                     try { req = JSON.parse(trimmed); } catch (e) { req = { cmd: trimmed }; }
-                    const cmd = req.cmd || req.mode || 'live-full';
+                    const cmd = (req.cmd || req.mode || 'live-full').toLowerCase();
 
-                    if (cmd === 'ping') {
+                    if (cmd === 'exit' || cmd === 'quit') {
+                        process.exit(0);
+                    } else if (cmd === 'ping') {
                         console.log(JSON.stringify({ status: 'ok', pong: true }));
                     } else if (cmd === 'live-full' || cmd === 'live-all') {
                         let status = null, indices = [], summary = null, items = [];
@@ -75,6 +81,7 @@ async function main() {
             });
             return;
         }
+
 
         if (mode === '--history') {
             const symbol = (process.argv[3] || '').toUpperCase().trim();

@@ -35,3 +35,7 @@ packages = ["src/nepse_tms"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
+markers = [
+    "integration: real network or integration test",
+]
+

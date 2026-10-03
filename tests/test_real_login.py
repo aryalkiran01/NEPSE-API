@@ -1,4 +1,5 @@
 import os
+import pytest
 from nepse_tms import TmsClient
 
 
@@ -7,11 +8,37 @@ USERNAME = os.environ.get("TMS_USERNAME", "")
 PASSWORD = os.environ.get("TMS_PASSWORD", "")
 
 
+ENABLE_REAL_TMS = os.environ.get("ENABLE_REAL_TMS_TESTS", "").lower() in ("1", "true", "yes")
+VALID_CREDS = bool(
+    USERNAME
+    and PASSWORD
+    and USERNAME not in ("your_tms_username", "")
+    and PASSWORD not in ("your_tms_password", "")
+)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(
+    not (ENABLE_REAL_TMS and VALID_CREDS),
+    reason="Real TMS integration tests are disabled by default. Set ENABLE_REAL_TMS_TESTS=1 and valid TMS_USERNAME/TMS_PASSWORD to run.",
+)
+def test_real_tms_login_manual():
+
+    """Manual integration test for TMS login using environment credentials."""
+    client = TmsClient(TMS_URL)
+    account = client.login(USERNAME, PASSWORD)
+    assert client.client_id is not None
+    assert account is not None
+
 
 def main():
+    if not (USERNAME and PASSWORD):
+        print("Please set TMS_USERNAME and TMS_PASSWORD environment variables.")
+        return
+
     client = TmsClient(TMS_URL)
 
-    print("Connecting to TMS 57...")
+    print("Connecting to TMS...")
 
     account = client.login(USERNAME, PASSWORD)
 
@@ -55,4 +82,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main()

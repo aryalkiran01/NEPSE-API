@@ -97,16 +97,31 @@ class HotPathExecutionEngine:
 
         # 2. Risk Engine Validation
         try:
-            free_qty = await self.broker.get_free_quantity(intent.symbol, use_cache=True)
-        except TypeError:
-            free_qty = await self.broker.get_free_quantity(intent.symbol)
+            try:
+                free_qty = await self.broker.get_free_quantity(intent.symbol, use_cache=True)
+            except TypeError:
+                free_qty = await self.broker.get_free_quantity(intent.symbol)
+        except Exception as exc:
+            record.state = ExecutionOrderState.REJECTED
+            record.message = f"Failed to retrieve free quantity for {intent.symbol}: {exc}"
+            self.circuit_breaker_record_failure()
+            self.execution_records[record.execution_id] = record
+            return record
 
         try:
-            sec = await self.broker.get_security(intent.symbol, use_cache=True)
-        except TypeError:
-            sec = await self.broker.get_security(intent.symbol)
+            try:
+                sec = await self.broker.get_security(intent.symbol, use_cache=True)
+            except TypeError:
+                sec = await self.broker.get_security(intent.symbol)
+        except Exception as exc:
+            record.state = ExecutionOrderState.REJECTED
+            record.message = f"Failed to retrieve security master for {intent.symbol}: {exc}"
+            self.circuit_breaker_record_failure()
+            self.execution_records[record.execution_id] = record
+            return record
 
         risk_res = self.risk_engine.validate_intent(
+
             intent=intent,
             strategy=strategy,
             price_event=price_event,

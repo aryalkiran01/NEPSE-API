@@ -16,6 +16,12 @@ MAX_PRICE_AGE_MS: float = 1000.0
 class PriceEvent:
     """
     Normalized market price tick event.
+
+    Data Quality Indicators:
+    - 'LIVE': Successfully received from live polling provider feed (HTTP polling, not exchange WebSocket push).
+    - 'PREVIOUS_SESSION': Historical or previous trading day closing price.
+    - 'CACHED_FALLBACK': Retained previous valid tick used when current poll has placeholder/invalid data.
+    - 'INVALID' / 'STALE' / 'NO_USABLE_PRICE': Unusable quote; blocked by risk engine from execution.
     """
 
     symbol: str
@@ -24,6 +30,7 @@ class PriceEvent:
     observation_timestamp: Optional[int | float | str] = None
     source: str = "unknown"
     sequence: Optional[int] = None
+
 
     volume: Optional[float] = None
     change: Optional[float] = None

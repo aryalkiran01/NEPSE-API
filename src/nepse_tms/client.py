@@ -148,12 +148,14 @@ class TmsClient:
 
     @staticmethod
     def _token_expired(response: httpx.Response) -> bool:
-        if response.status_code not in (401, 500):
-            return False
-        try:
-            return str(response.json().get("level", "")).upper() == "OAUTH"
-        except Exception:
-            return False
+        if response.status_code == 401:
+            return True
+        if response.status_code == 500:
+            try:
+                return str(response.json().get("level", "")).upper() == "OAUTH"
+            except Exception:
+                return False
+        return False
 
     def refresh(self) -> bool:
         """Swap the refresh cookie for a fresh access token."""
@@ -861,12 +863,14 @@ class TmsAsyncClient:
 
     @staticmethod
     def _token_expired(response: httpx.Response) -> bool:
-        if response.status_code not in (401, 500):
-            return False
-        try:
-            return str(response.json().get("level", "")).upper() == "OAUTH"
-        except Exception:
-            return False
+        if response.status_code == 401:
+            return True
+        if response.status_code == 500:
+            try:
+                return str(response.json().get("level", "")).upper() == "OAUTH"
+            except Exception:
+                return False
+        return False
 
     async def refresh(self) -> bool:
         response = await self.http.post(
