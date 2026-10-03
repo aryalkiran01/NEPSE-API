@@ -53,7 +53,7 @@ class RumessMarketDataProvider(MarketDataProvider):
         self._latest_market_status: Optional[Dict[str, Any]] = None
         self._latest_observation_time: Optional[str] = None
         self._daemon_proc: Optional[asyncio.subprocess.Process] = None
-        self._daemon_lock = asyncio.Lock()
+        self._daemon_lock: Optional[asyncio.Lock] = None
 
     async def _ensure_daemon(self) -> Optional[asyncio.subprocess.Process]:
         if not BRIDGE_SCRIPT_PATH.exists():
@@ -115,6 +115,8 @@ class RumessMarketDataProvider(MarketDataProvider):
             return []
 
         # Try daemon mode first for lowest latency and persistence
+        if self._daemon_lock is None:
+            self._daemon_lock = asyncio.Lock()
         async with self._daemon_lock:
             proc = await self._ensure_daemon()
             if proc and proc.stdin and proc.stdout and proc.returncode is None:
