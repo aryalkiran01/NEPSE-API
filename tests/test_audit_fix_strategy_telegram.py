@@ -419,7 +419,7 @@ class TestNetRiskRewardAndFeeBoundaries:
 class TestTelegramFailureIsolation:
     def test_registered_bot_commands_count(self):
         """Verify exact registered slash commands count in BOT_COMMANDS."""
-        assert len(BOT_COMMANDS) == 18
+        assert len(BOT_COMMANDS) == 19
         cmd_names = [c["command"] for c in BOT_COMMANDS]
         assert "start" in cmd_names
         assert "buy" in cmd_names
@@ -429,6 +429,7 @@ class TestTelegramFailureIsolation:
         assert "amosell" in cmd_names
         assert "cancel_exchange_order" in cmd_names
         assert "orders" in cmd_names
+        assert "fill" in cmd_names
         assert "portfolio" in cmd_names
         assert "status" in cmd_names
         assert "market" in cmd_names

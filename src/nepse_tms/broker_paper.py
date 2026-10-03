@@ -204,6 +204,147 @@ class PaperBroker(AsyncBroker):
             order_mode="AMO" if is_amo else "NORMAL",
         )
 
+    def fill_order(
+        self,
+        exchange_order_id: str,
+        fill_price: float | None = None,
+        fill_quantity: float | None = None,
+    ) -> Order:
+        """
+        Simulate a fill for an open paper order.
+        Updates order traded/remaining quantity and status.
+        Updates internal holdings (credits buy, debits sell).
+        """
+        import dataclasses
+
+        found_order: Order | None = None
+        for o in self._orders:
+            if o.exchange_order_id == exchange_order_id:
+                found_order = o
+                break
+
+        if not found_order:
+            raise ValueError(f"Order '{exchange_order_id}' not found in PaperBroker.")
+
+        if found_order.status in ("FILLED", "CANCELLED", "REJECTED"):
+            raise ValueError(
+                f"Cannot fill order '{exchange_order_id}' with status '{found_order.status}'."
+            )
+
+        remaining = (
+            found_order.remaining_quantity
+            if found_order.remaining_quantity > 0
+            else (found_order.quantity - found_order.traded_quantity)
+        )
+        actual_fill_qty = (
+            float(fill_quantity) if fill_quantity is not None else remaining
+        )
+        if actual_fill_qty <= 0:
+            raise ValueError(
+                f"Fill quantity must be positive, got {actual_fill_qty}."
+            )
+        if actual_fill_qty > remaining:
+            raise ValueError(
+                f"Fill quantity {actual_fill_qty} exceeds remaining quantity {remaining}."
+            )
+
+        actual_fill_price = (
+            float(fill_price) if fill_price is not None else found_order.price
+        )
+        if actual_fill_price <= 0:
+            raise ValueError(
+                f"Fill price must be positive, got {actual_fill_price}."
+            )
+
+        new_traded = found_order.traded_quantity + actual_fill_qty
+        new_remaining = max(0.0, found_order.quantity - new_traded)
+        new_status = "FILLED" if new_remaining == 0 else "PARTIALLY_FILLED"
+
+        updated_order = dataclasses.replace(
+            found_order,
+            traded_quantity=new_traded,
+            remaining_quantity=new_remaining,
+            status=new_status,
+        )
+        self._orders = [
+            updated_order if o.exchange_order_id == exchange_order_id else o
+            for o in self._orders
+        ]
+
+        sym = found_order.symbol.upper()
+        if found_order.side == Side.BUY:
+            existing = self._holdings.get(sym)
+            if existing:
+                old_qty = existing.total_quantity
+                old_cost = existing.avg_cost
+                new_tot = old_qty + actual_fill_qty
+                new_free = existing.free_quantity + actual_fill_qty
+                new_avg = (
+                    round(
+                        (old_qty * old_cost + actual_fill_qty * actual_fill_price)
+                        / new_tot,
+                        4,
+                    )
+                    if new_tot > 0
+                    else actual_fill_price
+                )
+                self._holdings[sym] = Holding(
+                    symbol=sym,
+                    total_quantity=new_tot,
+                    free_quantity=new_free,
+                    security_name=existing.security_name or f"Paper {sym}",
+                    raw={"avg_cost": new_avg, "wacc": new_avg},
+                )
+            else:
+                self._holdings[sym] = Holding(
+                    symbol=sym,
+                    total_quantity=actual_fill_qty,
+                    free_quantity=actual_fill_qty,
+                    security_name=f"Paper {sym}",
+                    raw={"avg_cost": actual_fill_price, "wacc": actual_fill_price},
+                )
+        elif found_order.side == Side.SELL:
+            existing = self._holdings.get(sym)
+            if existing:
+                new_tot = max(0.0, existing.total_quantity - actual_fill_qty)
+                new_free = max(0.0, existing.free_quantity - actual_fill_qty)
+                if new_tot <= 0:
+                    self._holdings.pop(sym, None)
+                else:
+                    self._holdings[sym] = Holding(
+                        symbol=sym,
+                        total_quantity=new_tot,
+                        free_quantity=new_free,
+                        security_name=existing.security_name,
+                        raw={
+                            "avg_cost": existing.avg_cost,
+                            "wacc": existing.avg_cost,
+                        },
+                    )
+
+        return updated_order
+
+    def set_position(
+        self,
+        symbol: str,
+        total_quantity: float,
+        free_quantity: float | None = None,
+        avg_cost: float = 1000.0,
+    ) -> None:
+        """Helper to seed/set paper positions for testing."""
+        sym = symbol.strip().upper()
+        fq = free_quantity if free_quantity is not None else total_quantity
+        if total_quantity <= 0:
+            self._holdings.pop(sym, None)
+        else:
+            self._holdings[sym] = Holding(
+                symbol=sym,
+                total_quantity=total_quantity,
+                free_quantity=fq,
+                security_name=f"Paper {sym}",
+                raw={"avg_cost": avg_cost, "wacc": avg_cost},
+            )
+
     async def cancel_order(self, exchange_order_id: str) -> bool:
         import dataclasses
         found = False
@@ -228,3 +369,4 @@ class PaperBroker(AsyncBroker):
 
     async def close(self) -> None:
         pass
+

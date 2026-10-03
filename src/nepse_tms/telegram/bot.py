@@ -103,6 +103,7 @@ BOT_COMMANDS: List[Dict[str, str]] = [
     {"command": "amosell", "description": "Place Sell AMO Order"},
     {"command": "cancel_exchange_order", "description": "Cancel Broker Order"},
     {"command": "orders", "description": "Recent Orders"},
+    {"command": "fill", "description": "Simulate Paper Fill (Paper Only)"},
     {"command": "portfolio", "description": "Portfolio & Cash"},
     {"command": "slippage", "description": "Slippage & Fill Analytics"},
     {"command": "latency", "description": "Execution Latency Telemetry"},
@@ -452,6 +453,9 @@ class TelegramControlBot:
 
             elif command_name in ("/positions", "positions"):
                 response_text = await self._handle_positions()
+
+            elif command_name in ("/fill", "fill", "/fill_paper", "fill_paper", "/paper_fill"):
+                response_text = await self._handle_fill_paper(cmd, user_id)
 
             elif command_name in ("/pnl", "p/l", "pnl"):
                 response_text = await self._handle_pnl()
@@ -2055,12 +2059,174 @@ class TelegramControlBot:
             last_market_update=last_update_str,
         )
 
+    async def _handle_fill_paper(self, cmd: ParsedCommand, user_id: str) -> str:
+        """
+        Simulate an immediate execution fill on an OPEN paper order.
+        Strictly disabled in LIVE mode for complete safety.
+        """
+        if self.mode != TradingMode.PAPER:
+            return "❌ <b>SIMULATED FILLS DISABLED</b>\nManual paper fill simulation is strictly disabled in LIVE mode."
+
+        if not cmd.args:
+            return (
+                "🎯 <b>SIMULATE PAPER FILL</b>\n"
+                "────────────────────\n"
+                "Usage: <code>/fill &lt;ORDER_ID&gt; [PRICE] [QTY]</code>\n\n"
+                "<i>Example: /fill PAPER-1001</i>\n"
+                "<i>Example: /fill PAPER-1001 1340 10</i>"
+            )
+
+        order_id = cmd.args[0].strip()
+        fill_price_arg: Optional[float] = None
+        fill_qty_arg: Optional[int] = None
+        if len(cmd.args) > 1:
+            try:
+                fill_price_arg = float(cmd.args[1])
+            except ValueError:
+                return f"❌ Invalid fill price '{cmd.args[1]}'. Must be a numeric value."
+        if len(cmd.args) > 2:
+            try:
+                fill_qty_arg = int(cmd.args[2])
+            except ValueError:
+                return f"❌ Invalid fill quantity '{cmd.args[2]}'. Must be an integer."
+
+        if not self.broker:
+            return "❌ Broker is not configured."
+
+        if not hasattr(self.broker, "fill_order"):
+            return "❌ Current broker does not support paper fill simulation."
+
+        try:
+            updated_order = self.broker.fill_order(
+                order_id, fill_price=fill_price_arg, fill_quantity=fill_qty_arg
+            )
+        except ValueError as exc:
+            return f"❌ <b>FILL REJECTED</b>\n{exc}"
+        except Exception as exc:
+            logger.error("Failed to execute paper fill: %s", exc)
+            return f"❌ <b>FILL ERROR</b>\n{exc}"
+
+        actual_fill_price = fill_price_arg if fill_price_arg is not None else updated_order.price
+        actual_fill_qty = fill_qty_arg if fill_qty_arg is not None else int(updated_order.traded_quantity)
+
+        # 1. Update TradeLedger
+        if self.trade_ledger:
+            try:
+                if order_id not in self.trade_ledger.trades:
+                    self.trade_ledger.open_trade(
+                        execution_id=order_id,
+                        symbol=updated_order.symbol,
+                        side=updated_order.side,
+                        quantity=int(updated_order.quantity),
+                        entry_price=updated_order.price,
+                        trigger_price=updated_order.price,
+                        user_id=user_id,
+                    )
+                self.trade_ledger.record_fill(
+                    execution_id=order_id,
+                    fill_quantity=actual_fill_qty,
+                    fill_price=actual_fill_price,
+                    user_id=user_id,
+                )
+            except Exception as exc:
+                logger.warning("Failed to record fill in TradeLedger: %s", exc)
+
+        # 2. Update Database & WAL
+        if self.db_writer:
+            try:
+                side_name = (
+                    updated_order.side.name
+                    if hasattr(updated_order.side, "name")
+                    else str(updated_order.side)
+                )
+                await self.db_writer.record_fill(
+                    execution_id=order_id,
+                    symbol=updated_order.symbol,
+                    side=side_name,
+                    fill_quantity=actual_fill_qty,
+                    fill_price=actual_fill_price,
+                    fee=0.0,
+                )
+                await self.db_writer.save_order(
+                    execution_id=order_id,
+                    symbol=updated_order.symbol,
+                    side=side_name,
+                    quantity=int(updated_order.quantity),
+                    requested_price=updated_order.price,
+                    state=updated_order.status,
+                    filled_quantity=int(updated_order.traded_quantity),
+                    remaining_quantity=int(updated_order.remaining_quantity),
+                    avg_fill_price=actual_fill_price,
+                )
+                await self.db_writer.log_order_event(
+                    execution_id=order_id,
+                    from_state="OPEN",
+                    to_state=updated_order.status,
+                    reason="Simulated Paper Fill via Telegram",
+                )
+                holdings = await self.broker.get_positions(held_only=False)
+                pos_dicts = []
+                for h in holdings:
+                    if isinstance(h, dict):
+                        pos_dicts.append(h)
+                    else:
+                        d = dict(h.__dict__)
+                        d["avg_cost"] = getattr(h, "avg_cost", 0.0)
+                        pos_dicts.append(d)
+                await self.db_writer.snapshot_positions(pos_dicts, user_id=user_id)
+            except Exception as exc:
+                logger.warning("Failed to persist fill to DB: %s", exc)
+
+        # 3. Release sell reservation if applicable
+        if updated_order.side == Side.SELL and self.risk_engine:
+            try:
+                user_key = f"{user_id}:{updated_order.symbol.strip().upper()}"
+                self.risk_engine.reservation_manager.release(user_key, order_id)
+            except Exception as exc:
+                logger.warning("Failed to release sell reservation: %s", exc)
+
+        # 4. Resulting Position text
+        pos_text = "None (0 shares)"
+        if hasattr(self.broker, "get_positions"):
+            try:
+                holdings_list = await self.broker.get_positions(held_only=False)
+                h_match = next(
+                    (h for h in holdings_list if h.symbol.upper() == updated_order.symbol.upper()),
+                    None,
+                )
+                if h_match and h_match.total_quantity > 0:
+                    pos_text = f"<b>{h_match.symbol}</b>: Total={int(h_match.total_quantity)} | Free={int(h_match.free_quantity)} @ Rs {h_match.avg_cost:.2f}"
+                else:
+                    pos_text = f"<b>{updated_order.symbol}</b>: 0 shares (closed)"
+            except Exception:
+                pass
+
+        side_str = updated_order.side.name if hasattr(updated_order.side, "name") else str(updated_order.side)
+        return (
+            "🎯 <b>PAPER ORDER FILLED</b>\n"
+            "────────────────────\n"
+            f"<b>Order ID:</b> <code>{updated_order.exchange_order_id}</code>\n"
+            f"<b>Symbol:</b> <b>{updated_order.symbol}</b>\n"
+            f"<b>Side:</b> {side_str}\n"
+            f"<b>Traded Qty:</b> {int(updated_order.traded_quantity)} / {int(updated_order.quantity)}\n"
+            f"<b>Fill Price:</b> Rs {actual_fill_price:.2f}\n"
+            f"<b>Order Status:</b> <i>{updated_order.status}</i> ✅\n"
+            "────────────────────\n"
+            f"<b>Current Holding:</b> {pos_text}"
+        )
+
     async def _handle_orders(self, session: Optional[Any] = None) -> str:
         orders: List[Dict[str, Any]] = []
         if self.broker and hasattr(self.broker, "get_orders"):
             try:
                 ord_objs = await self.broker.get_orders()
-                orders = [o if isinstance(o, dict) else o.__dict__ for o in ord_objs]
+                for o in ord_objs:
+                    if isinstance(o, dict):
+                        orders.append(o)
+                    else:
+                        d = dict(o.__dict__)
+                        d["filled_quantity"] = getattr(o, "traded_quantity", 0.0)
+                        orders.append(d)
             except Exception as exc:
                 logger.warning("Failed to fetch orders from broker: %s", exc)
 
@@ -2070,14 +2236,20 @@ class TelegramControlBot:
             except Exception:
                 pass
 
-        return format_orders(orders, mode=self.mode.value)
+        return format_orders(list(reversed(orders)), mode=self.mode.value)
 
     async def _handle_positions(self) -> str:
         positions: List[Dict[str, Any]] = []
         if self.broker and hasattr(self.broker, "get_positions"):
             try:
                 pos_objs = await self.broker.get_positions()
-                positions = [p if isinstance(p, dict) else p.__dict__ for p in pos_objs]
+                for p in pos_objs:
+                    if isinstance(p, dict):
+                        positions.append(p)
+                    else:
+                        d = dict(p.__dict__)
+                        d["avg_cost"] = getattr(p, "avg_cost", 0.0)
+                        positions.append(d)
             except Exception as exc:
                 logger.warning("Failed to fetch positions from broker: %s", exc)
 

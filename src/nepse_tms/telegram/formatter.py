@@ -864,10 +864,12 @@ def format_positions(positions: List[Dict[str, Any]]) -> str:
     ]
 
     for pos in positions:
-        symbol = pos.get("symbol", "N/A")
-        total = pos.get("total_quantity", 0)
-        free = pos.get("free_quantity", 0)
-        cost = pos.get("avg_cost")
+        symbol = pos.get("symbol") if isinstance(pos, dict) else getattr(pos, "symbol", "N/A")
+        total = pos.get("total_quantity", 0) if isinstance(pos, dict) else getattr(pos, "total_quantity", 0)
+        free = pos.get("free_quantity", 0) if isinstance(pos, dict) else getattr(pos, "free_quantity", 0)
+        cost = pos.get("avg_cost") if isinstance(pos, dict) else getattr(pos, "avg_cost", None)
+        if cost is None and isinstance(pos, dict) and "raw" in pos and isinstance(pos["raw"], dict):
+            cost = pos["raw"].get("avg_cost") or pos["raw"].get("wacc")
         cost_str = f" @ Rs {cost:.1f}" if cost is not None else ""
         lines.append(f"• <b>{symbol}</b>: Total={total} | Free={free}{cost_str}")
 
@@ -888,13 +890,17 @@ def format_orders(orders: List[Dict[str, Any]], mode: str = "PAPER") -> str:
         symbol = o.get("symbol", "N/A")
         side = o.get("side", "N/A")
         qty = o.get("quantity", 0)
+        filled_qty = o.get("filled_quantity") if o.get("filled_quantity") is not None else o.get("traded_quantity", 0)
         price = o.get("price") or o.get("requested_price") or o.get("submitted_price", 0.0)
         state = o.get("status") or o.get("state", "UNKNOWN")
         ts = o.get("created_at") or o.get("timestamp") or "N/A"
         ord_mode = o.get("order_mode") or o.get("mode") or mode
         ts_str = str(ts)
         time_str = ts_str.split("T")[-1][:8] if "T" in ts_str else ts_str[:19]
-        lines.append(f"• <code>{str(order_id)[:10]}</code> | <b>{symbol}</b> {side} {qty} @ Rs {price:.1f} | <i>{state}</i> | {time_str} | <b>{ord_mode}</b>")
+        filled_str = int(filled_qty) if isinstance(filled_qty, (int, float)) and filled_qty == int(filled_qty) else filled_qty
+        lines.append(
+            f"• <code>{order_id}</code> | <b>{symbol}</b> {side} {qty} (Filled: {filled_str}) @ Rs {price:.1f} | <i>{state}</i> | {time_str} | <b>{ord_mode}</b>"
+        )
 
     return "\n".join(lines)
 
