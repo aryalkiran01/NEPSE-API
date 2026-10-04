@@ -150,7 +150,7 @@ async def test_tui_paper_order_execution_flow(paper_service):
 async def test_tui_dry_run_validation_no_tms_post(tmp_path):
     """Test DRY_RUN execution executes full risk checks with 0 TMS POST calls."""
     db_file = str(tmp_path / "dry_run.db")
-    service = TradingService(mode=TradingMode.DRY_RUN, db_path=db_file)
+    service = TradingService(mode=TradingMode.DRY_RUN, db_path=db_file, tms_broker_id=58)
     service.risk_engine.config.enforce_market_hours = False
     service.risk_engine.config.market_open = True
 
@@ -214,7 +214,7 @@ async def test_tui_risk_engine_enforcement(paper_service):
 async def test_live_sell_fresh_holdings_revalidation(tmp_path):
     """Test LIVE SELL requires fresh TMS holdings query and rejects insufficient shares."""
     db_file = str(tmp_path / "live_test.db")
-    service = TradingService(mode=TradingMode.LIVE, db_path=db_file)
+    service = TradingService(mode=TradingMode.LIVE, db_path=db_file, tms_broker_id=58)
     service.risk_engine.config.enforce_market_hours = False
     service.risk_engine.config.market_open = True
 
@@ -258,7 +258,7 @@ async def test_live_sell_fresh_holdings_revalidation(tmp_path):
 async def test_live_confirmation_token_security(tmp_path):
     """Test LIVE trading single-use confirmation token lifecycle and tampering defense."""
     db_file = str(tmp_path / "live_sec.db")
-    service = TradingService(mode=TradingMode.LIVE, db_path=db_file)
+    service = TradingService(mode=TradingMode.LIVE, db_path=db_file, tms_broker_id=58)
     service.risk_engine.config.enforce_market_hours = False
     service.risk_engine.config.market_open = True
 
