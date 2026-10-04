@@ -81,8 +81,17 @@ class NepseQuantTerminal(App[None]):
         height: 1fr;
     }
 
+    ContentSwitcher {
+        height: 1fr;
+    }
+
     TabPane {
-        padding: 1;
+        height: 1fr;
+        padding: 0 1;
+    }
+
+    VerticalScroll {
+        height: 1fr;
     }
 
     Footer {

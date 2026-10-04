@@ -411,3 +411,52 @@ async def test_security_audit_logs_redact_secrets(paper_service):
     assert details["cookie"] == "[REDACTED]"
     assert details["authorization"] == "[REDACTED]"
     assert "super_secret_password_123" not in str(details)
+
+
+@pytest.mark.anyio
+async def test_all_9_screens_visibly_rendered_with_non_zero_dimensions(paper_service):
+    """Regression test: verify all 9 screens have non-zero dimensions and render visible widgets."""
+    app = NepseQuantTerminal(service=paper_service, mode=TradingMode.PAPER)
+    tabs = [
+        "tab-market",
+        "tab-watchlist",
+        "tab-signals",
+        "tab-positions",
+        "tab-orders",
+        "tab-strategies",
+        "tab-risk",
+        "tab-ai",
+        "tab-logs",
+    ]
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.1)
+        for tab_id in tabs:
+            app.query_one(TabbedContent).active = tab_id
+            await pilot.pause(0.05)
+            pane = app.query_one(f"#{tab_id}")
+            screen_widget = pane.children[0]
+
+            assert screen_widget.size.height > 0, f"{tab_id} screen has height 0"
+            assert screen_widget.size.width > 0, f"{tab_id} screen has width 0"
+
+            visible_count = sum(
+                1 for w in screen_widget.walk_children() if w.size.height > 0 and w.size.width > 0
+            )
+            assert visible_count > 0, f"{tab_id} has no visible widgets"
+
+
+@pytest.mark.anyio
+async def test_market_screen_renders_gracefully_when_market_status_fails(paper_service):
+    """Verify MarketScreen renders placeholder metrics even if get_nepse_market_status throws."""
+    with patch("nepse_tms.terminal.screens.market.get_nepse_market_status", side_effect=RuntimeError("Provider offline")):
+        app = NepseQuantTerminal(service=paper_service, mode=TradingMode.PAPER)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause(0.1)
+            ms = app.query_one("#screen-market", MarketScreen)
+            assert ms.size.height > 0
+            tg = ms.query_one("#table-gainers", DataTable)
+            assert tg.row_count > 0
+            tl = ms.query_one("#table-losers", DataTable)
+            assert tl.row_count > 0
+

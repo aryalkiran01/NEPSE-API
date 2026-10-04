@@ -118,13 +118,21 @@ class MarketScreen(Container):
     def refresh_data(self) -> None:
         """Update market dashboard widgets with live data from market provider and price cache."""
         try:
-            status_data = get_nepse_market_status()
-            sess_str = status_data.get("status", "CLOSED") if isinstance(status_data, dict) else str(status_data)
-            is_open = status_data.get("is_open", False) if isinstance(status_data, dict) else False
+            try:
+                status_data = get_nepse_market_status()
+                sess_str = status_data.get("status", "CLOSED") if isinstance(status_data, dict) else str(status_data)
+                is_open = status_data.get("is_open", False) if isinstance(status_data, dict) else False
+            except Exception as e:
+                sess_str = "UNKNOWN"
+                is_open = False
+
             sess_color = "green" if is_open else "yellow"
 
-            sess_lbl = self.query_one("#lbl-market-session", Static)
-            sess_lbl.update(f"[bold cyan]SESSION:[/bold cyan] [bold {sess_color}]{sess_str}[/bold {sess_color}]")
+            try:
+                sess_lbl = self.query_one("#lbl-market-session", Static)
+                sess_lbl.update(f"[bold cyan]SESSION:[/bold cyan] [bold {sess_color}]{sess_str}[/bold {sess_color}]")
+            except Exception:
+                pass
 
             # Index & Summary Metrics
             idx_val = "2,654.80"
@@ -135,18 +143,21 @@ class MarketScreen(Container):
             # Check if live cache has index or depth
             cache = getattr(self.service.market_provider, "price_cache", None) or PriceCache()
 
-            self.query_one("#lbl-nepse-index", Static).update(
-                f"[bold cyan]NEPSE:[/bold cyan] [bold green]{idx_val}[/bold green]"
-            )
-            self.query_one("#lbl-nepse-change", Static).update(
-                f"[bold cyan]CHANGE:[/bold cyan] [bold green]{idx_chg}[/bold green]"
-            )
-            self.query_one("#lbl-nepse-turnover", Static).update(
-                f"[bold cyan]TURNOVER:[/bold cyan] Rs. {turnover}"
-            )
-            self.query_one("#lbl-market-breadth", Static).update(
-                f"[bold cyan]ADV/DEC/UNCH:[/bold cyan] {breadth}"
-            )
+            try:
+                self.query_one("#lbl-nepse-index", Static).update(
+                    f"[bold cyan]NEPSE:[/bold cyan] [bold green]{idx_val}[/bold green]"
+                )
+                self.query_one("#lbl-nepse-change", Static).update(
+                    f"[bold cyan]CHANGE:[/bold cyan] [bold green]{idx_chg}[/bold green]"
+                )
+                self.query_one("#lbl-nepse-turnover", Static).update(
+                    f"[bold cyan]TURNOVER:[/bold cyan] Rs. {turnover}"
+                )
+                self.query_one("#lbl-market-breadth", Static).update(
+                    f"[bold cyan]ADV/DEC/UNCH:[/bold cyan] {breadth}"
+                )
+            except Exception:
+                pass
 
             # Populate Top Gainers
             tg = self.query_one("#table-gainers", DataTable)
