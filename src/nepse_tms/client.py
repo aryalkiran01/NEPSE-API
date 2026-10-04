@@ -42,7 +42,7 @@ import math
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 import httpx
 
@@ -1255,12 +1255,18 @@ class TmsAsyncClient:
         check_band: bool = True,
         order_mode: str = "NORMAL",
     ) -> OrderResult:
+        t0 = time.perf_counter_ns()
         if str(order_mode).upper() == "AMO":
             return await self.after_market_order(
                 side=side, symbol=symbol, quantity=quantity, price=price, dry_run=dry_run
             )
 
         # NORMAL order path
+        side = Side.parse(side)
+        if quantity <= 0:
+            raise OrderRejected("quantity must be positive", ["quantity <= 0"])
+
+        sec = await self.security(symbol)
         band = await self.price_band(sec) if check_band else None
 
         problems = []

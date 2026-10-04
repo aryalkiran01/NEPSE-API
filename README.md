@@ -12,26 +12,69 @@ Direct REST API integration with local captcha resolution, risk engine validatio
 
 ## 🚀 Quick Execution Cheatsheet
 
-### 1. Run the Terminal Service
+### 1. Run the NEPSE Quant Terminal (Textual TUI Workstation)
+Launch the modern, keyboard-driven terminal workstation with 9 dedicated screens:
+
 ```bash
-# Run in PAPER Trading Mode (Default & Safe)
+# Launch in PAPER Trading Mode (Default & Recommended)
+uv run python -m nepse_tms.terminal
+
+# Launch in DRY-RUN Mode (Full risk validation without sending orders to TMS)
+uv run python -m nepse_tms.terminal --mode DRY_RUN
+
+# Launch in SIMULATION Mode
+uv run python -m nepse_tms.terminal --mode SIMULATION
+
+# Custom broker or database path
+uv run python -m nepse_tms.terminal --mode PAPER --broker-id 57 --db-path nepse_tms.db
+```
+
+#### ⌨️ Terminal Keyboard Shortcuts & Navigation
+| Shortcut | Action | Description |
+| :--- | :--- | :--- |
+| **`B`** | **Buy Dialog** | Open interactive Buy Order entry modal |
+| **`S`** | **Sell Dialog** | Open interactive Sell Order entry modal |
+| **`R`** | **Refresh All** | Immediately re-query market prices, positions, and orders |
+| **`W`** | **Watchlist** | Navigate directly to the Watchlist screen |
+| **`P`** | **Positions** | Navigate directly to Portfolio & Depository Holdings |
+| **`H`** / **`?`** | **Help** | Display keyboard shortcuts and modal guide |
+| **`Q`** | **Quit** | Cleanly disconnect sessions and exit the workstation |
+
+#### 🖥️ Workstation Screens (9 Dedicated Tabs)
+1. **Market**: Live indices, sector turnover, top gainers/losers, and market summary.
+2. **Watchlist**: Real-time monitored scrip table with instant Buy/Sell triggers.
+3. **Signals**: Real-time technical strategy signals and indicators (RSI, EMA, Breakouts).
+4. **Positions**: Depository holdings, WACC average price, and real-time unrealized P&L.
+5. **Orders**: Active order book, order status tracking, and cancel triggers.
+6. **Strategies**: Active automated trading strategies with arm/disarm controls.
+7. **Risk**: Circuit breakers, daily loss meters, margin limits, and market-hours guard status.
+8. **AI Assistant**: Natural language market analysis and command assistance.
+9. **Logs**: Real-time structured system audit trail with automated secret redaction.
+
+---
+
+### 2. Run the Telegram Bot Control Service
+```bash
+# Run Telegram Bot in PAPER Mode (Default)
 uv run python -m nepse_tms
 
-# Run in LIVE Trading Mode
+# Run Telegram Bot in LIVE Mode
 # (Requires valid TMS credentials and TELEGRAM_BOT_TOKEN in .env)
 TRADING_MODE=LIVE uv run python -m nepse_tms
 ```
 
-### 2. Run the Test Suite
+---
+
+### 3. Run the Test Suite
 ```bash
-# Run all 390+ unit and integration tests
-uv run --extra dev pytest tests/ -q
+# Run all 540+ unit and adversarial hardening tests
+uv run pytest tests/ -q
 
-# Run a specific test phase (e.g. Scrip Validation, Portfolio & AMO Audit)
-uv run --extra dev pytest tests/test_phase16_scrip_portfolio_amo_audit.py -v
+# Run the Terminal TUI test suite
+uv run pytest tests/test_terminal_tui.py -v
 
-# Check Python code compilation
-uv run python -m compileall src
+# Run the Adversarial Hardening test suite
+uv run pytest tests/test_adversarial_final_hardening.py -v
 ```
 
 ---

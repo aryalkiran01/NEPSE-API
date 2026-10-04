@@ -24,6 +24,7 @@ from nepse_tms.broker import AsyncBroker
 from nepse_tms.broker_paper import PaperBroker
 from nepse_tms.db.writer import AsyncDatabaseWriter
 from nepse_tms.errors import (
+    BrokerConfigurationError,
     BrokerConnectionError,
     BrokerTimeoutError,
     InsufficientQuantityError,

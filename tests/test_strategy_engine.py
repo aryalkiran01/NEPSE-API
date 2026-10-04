@@ -189,7 +189,7 @@ def test_duplicate_trigger_prevention_on_repeated_prices():
 
     # Repeated price events above target: 568.10, 568.20, 568.30, 569.00
     prices = [568.10, 568.20, 568.30, 569.00]
-    total_intents: List[ExecutionIntent] = []
+    total_intents: list[ExecutionIntent] = []
 
     for p in prices:
         intents = engine.on_price_event(PriceEvent("CIT", p))
