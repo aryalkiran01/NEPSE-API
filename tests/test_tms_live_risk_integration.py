@@ -106,7 +106,7 @@ async def test_live_buy_with_sufficient_collateral_passes_risk_engine():
     mock_cache = PriceCache()
     mock_cache.update(price_evt)
     mock_market.cache = mock_cache
-    mock_market.latest_price = AsyncMock(return_value=price_evt)
+    mock_market.latest_price = AsyncMock(side_effect=lambda sym: PriceEvent(symbol=sym, price=640.0, timestamp_ns=time.perf_counter_ns()))
 
     exec_engine = HotPathExecutionEngine(
         broker=mock_broker,

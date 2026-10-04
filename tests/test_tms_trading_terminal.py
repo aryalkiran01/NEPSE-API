@@ -118,11 +118,21 @@ async def test_tms_connection_success_and_failure():
     resp_empty = await bot.process_command(cmd_test_empty)
     assert "must be present before testing" in resp_empty
 
-    # 2. Configure credentials
+    # 2. Reject plaintext credentials in Telegram command
     cmd_cfg = parse_telegram_message("/tms 58 kiran@example CorrectPassword", "100", "user_1")
     resp_cfg = await bot.process_command(cmd_cfg)
-    assert "Connection:</b> CONNECTED 🟢" in resp_cfg or "CONNECTED 🟢" in resp_cfg
+    assert "SECURITY REJECTION" in resp_cfg or "Plaintext Password" in resp_cfg
     assert "CorrectPassword" not in resp_cfg
+
+    # Configure session securely (e.g. from environment / secure store)
+    sess_user1 = bot.session_manager.get_session("user_1")
+    sess_user1.set_tms_credentials("58", "kiran@example", "CorrectPassword")
+
+    # Test /tms_test success
+    cmd_test_ok = parse_telegram_message("/tms_test", "100", "user_1")
+    resp_ok = await bot.process_command(cmd_test_ok)
+    assert "CONNECTED 🟢" in resp_ok
+    assert "CorrectPassword" not in resp_ok
 
     # 3. Connection failure scenario
     mock_broker.authenticate.side_effect = Exception("Invalid username or password")
@@ -315,7 +325,7 @@ async def test_credentials_never_exposed():
     resp = await bot.process_command(cmd)
 
     assert secret_pass not in resp
-    assert "••••••••" in resp
+    assert "SECURITY REJECTION" in resp or "NEVER" in resp
 
     # Check /status output
     status_cmd = parse_telegram_message("/status", "100", "user_1")

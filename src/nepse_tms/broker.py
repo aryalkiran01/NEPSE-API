@@ -8,6 +8,7 @@ low-level reverse-engineered TMS HTTP mechanics.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -827,12 +828,14 @@ class TmsAsyncBroker(AsyncBroker):
         self,
         base_url: str,
         *,
+        broker_id: int | None = None,
         timeout: float = 40.0,
         transport: httpx.AsyncBaseTransport | None = None,
         client: TmsAsyncClient | None = None,
         holdings_cache_ttl: float | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
+        self.broker_id = broker_id
         self.client = client or TmsAsyncClient(
             self.base_url, timeout=timeout, transport=transport
         )
@@ -846,8 +849,35 @@ class TmsAsyncBroker(AsyncBroker):
         self._security_cache: dict[str, Security] = {}
         self._price_band_cache: dict[str, PriceBand] = {}
         self._price_band_cache_ts: dict[str, float] = {}
+        self._auth_lock = asyncio.Lock()
+        self._authenticated: bool = False
 
     # ------------------------------------------------------------ Session / Auth
+
+    async def _refresh_session_async(self) -> bool:
+        """Internal refresh hook, wrapped by _ensure_authenticated_async with lock deduplication."""
+        if hasattr(self.client, "refresh"):
+            res = self.client.refresh()
+            if asyncio.iscoroutine(res):
+                ok = await res
+            else:
+                ok = bool(res)
+            self._authenticated = ok
+            return ok
+        self._authenticated = True
+        return True
+
+    async def _ensure_authenticated_async(self) -> bool:
+        """Concurrency-safe authentication/refresh gate preventing storm of simultaneous 401 refreshes."""
+        if await self.is_authenticated():
+            return True
+        async with self._auth_lock:
+            if await self.is_authenticated():
+                return True
+            ok = await self._refresh_session_async()
+            if ok:
+                self._authenticated = True
+            return ok
 
     async def authenticate(
         self,
@@ -864,11 +894,15 @@ class TmsAsyncBroker(AsyncBroker):
                 await self.client.authenticate(
                     username, password, captcha_id, captcha_text
                 )
+                self._authenticated = True
                 return await self.get_account()
-            return await self.client.login(
+            acc = await self.client.login(
                 username, password, attempts=attempts, solver=solver
             )
+            self._authenticated = True
+            return acc
         except AuthenticationError:
+            self._authenticated = False
             raise
         except (httpx.TimeoutException, httpx.ConnectTimeout) as exc:
             raise BrokerTimeoutError(f"Authentication timed out: {exc}") from exc
@@ -887,10 +921,24 @@ class TmsAsyncBroker(AsyncBroker):
         if hasattr(self.client, "http") and hasattr(self.client.http, "_transport"):
             restored.http._transport = self.client.http._transport
         self.client = restored
-        return await self.is_authenticated()
+        is_auth = await self.is_authenticated()
+        self._authenticated = is_auth
+        return is_auth
 
     async def is_authenticated(self) -> bool:
-        return await self.client.authenticated
+        if self._authenticated:
+            return True
+        import inspect
+        auth = getattr(self.client, "authenticated", None)
+        if auth is not None:
+            if callable(auth):
+                auth = auth()
+            if inspect.isawaitable(auth):
+                return await auth
+            return bool(auth)
+        if getattr(self.client, "user_id", None) is not None:
+            return True
+        return False
 
     # ------------------------------------------------------------- Account & Master
 

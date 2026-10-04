@@ -290,23 +290,32 @@ class TelegramControlBot:
                 reply_markup = get_control_hub_keyboard()
 
             elif command_name in ("/tms", "/tms_account"):
-                if len(cmd.args) >= 1:
+                if len(cmd.args) >= 3:
+                    # Explicit rejection if user tries to pass password in telegram chat
+                    response_text = (
+                        "❌ <b>SECURITY REJECTION: Plaintext Password Detected</b>\n\n"
+                        "🔐 <b>SECURITY NOTICE</b>\n"
+                        "TMS Passwords must NEVER be sent via Telegram chat messages.\n"
+                        "Please configure credentials securely in your environment variables:\n"
+                        "• <code>TMS_BROKER_ID</code>\n"
+                        "• <code>TMS_USERNAME</code>\n"
+                        "• <code>TMS_PASSWORD</code>\n"
+                        "in your <code>.env</code> file or secure credential store.\n\n"
+                        "Use <code>/tms_test</code> to test authenticated connection."
+                    )
+                elif len(cmd.args) in (1, 2):
                     broker_id = cmd.args[0]
                     username = cmd.args[1] if len(cmd.args) > 1 else ""
-                    raw_pass = cmd.args[2] if len(cmd.args) > 2 else ""
                     clean_id = normalize_broker_id(broker_id) or broker_id
                     tms_url = resolve_tms_base_url(broker_id=clean_id)
-                    session.set_tms_credentials(clean_id, username, raw_pass)
-                    if raw_pass:
-                        session.is_authenticated = True
-                    conn_status = "CONNECTED 🟢" if session.is_authenticated else "NOT CONNECTED 🔴"
+                    session.set_tms_credentials(clean_id, username, "")
                     masked_u = self.session_manager.mask_account_id(username) if username else None
                     settings_text = format_tms_account_settings(
                         broker_id=clean_id,
                         tms_url=tms_url,
                         username=masked_u,
-                        has_password=bool(session.encrypted_pass),
-                        connection_status=conn_status,
+                        has_password=bool(os.getenv("TMS_PASSWORD")),
+                        connection_status="NOT CONNECTED 🔴",
                     )
                     security_notice = (
                         "🔐 <b>SECURITY NOTICE</b>\n"

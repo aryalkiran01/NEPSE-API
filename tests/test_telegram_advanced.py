@@ -126,18 +126,20 @@ async def test_telegram_connect_and_disconnect() -> None:
     broker = PaperBroker()
     bot = TelegramControlBot(broker=broker)
 
-    # Test direct /tms credential setup
+    # 1. Plaintext password command must be rejected
     cmd_conn = parse_telegram_message("/tms 58 MY_USER SECRET_PASS", chat_id="100", user_id="user_1")
     resp_conn = await bot.process_command(cmd_conn)
-    assert "Broker ID:</b> 58" in resp_conn
+    assert "SECURITY REJECTION" in resp_conn or "SECURITY NOTICE" in resp_conn
     assert "SECRET_PASS" not in resp_conn
 
-    # Verify session
+    # 2. Connect session securely through session manager
     sess = bot.session_manager.get_session("user_1")
+    sess.set_tms_credentials("58", "MY_USER", "SECURE_PASS")
+    sess.is_authenticated = True
     assert sess.is_authenticated is True
     assert sess.encrypted_pass is not None
 
-    # Test /disconnect
+    # 3. Test /disconnect
     cmd_disc = parse_telegram_message("/disconnect", chat_id="100", user_id="user_1")
     resp_disc = await bot.process_command(cmd_disc)
     assert "DISCONNECTED" in resp_disc

@@ -1002,11 +1002,24 @@ class AsyncDatabaseWriter:
         success: bool = True,
     ) -> int:
         try:
+            from nepse_tms.monitoring.structured_logger import redact_secrets
+
+            clean_args = arguments
+            if clean_args:
+                cmd_lower = (command or "").lower()
+                if cmd_lower in ("/tms", "tms", "/connect", "connect", "/login", "login"):
+                    parts = clean_args.strip().split()
+                    if len(parts) >= 3:
+                        clean_args = f"{parts[0]} {parts[1]} [REDACTED]"
+                clean_args = str(redact_secrets(clean_args))
+
+            clean_resp = str(redact_secrets(response)) if response is not None else None
+
             return await self.db.execute_insert(
                 """INSERT INTO telegram_commands
                    (chat_id, user_id, command, arguments, response, success)
                    VALUES (?, ?, ?, ?, ?, ?)""",
-                (chat_id, user_id, command, arguments, response,
+                (chat_id, user_id, command, clean_args, clean_resp,
                  1 if success else 0),
             )
         except Exception as exc:

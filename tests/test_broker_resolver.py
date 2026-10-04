@@ -195,11 +195,10 @@ async def test_telegram_multi_broker_flow():
     assert "SuperSecretDealerPass123" not in resp_pass
     assert "dealer_trader" not in resp_pass or "de****er" in resp_pass  # Masked
 
-    # 3. Direct /tms 58 username password command
+    # 3. Direct /tms 58 username password command is rejected for security
     cmd_direct = parse_telegram_message(
         "/tms 58 kiran_trader MyPassword999", "100", "user_1"
     )
     resp_direct = await bot.process_command(cmd_direct)
-    assert "Broker ID:</b> 58" in resp_direct
-    assert "TMS URL:</b> https://tms58.nepsetms.com.np" in resp_direct
+    assert "SECURITY REJECTION" in resp_direct or "SECURITY NOTICE" in resp_direct
     assert "MyPassword999" not in resp_direct

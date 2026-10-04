@@ -45,9 +45,9 @@ SENSITIVE_KEY_PATTERNS = re.compile(
 
 TELEGRAM_TOKEN_REGEX = re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b")
 KV_SECRET_REGEX = re.compile(
-    r"(?i)\b(password|pass|token|bot_token|cookie|secret|auth|authorization)=([^\s&;]+)"
+    r"(?i)\b(password|pass|pwd|token|bot_token|access_token|refresh_token|cookie|cookies|session|xsrf|csrf|secret|client_secret|authorization|auth|credential|credentials)\s*[:=]\s*([^\s&;,\"]+)"
 )
-BEARER_TOKEN_REGEX = re.compile(r"(?i)\b(bearer\s+)([a-zA-Z0-9\.\-_]+)")
+BEARER_TOKEN_REGEX = re.compile(r"(?i)\b(bearer|jwt|token)\s+([a-zA-Z0-9\.\-_]+)")
 
 
 def redact_secrets(val: Any) -> Any:

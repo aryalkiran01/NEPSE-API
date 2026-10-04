@@ -545,6 +545,7 @@ class HotPathExecutionEngine:
                 rec.state = ExecutionOrderState.UNKNOWN
                 rec.reconciliation_required = True
                 rec.message = f"AMBIGUOUS_RECONCILIATION: {len(candidates)} candidate orders found for {rec.symbol} ({target_side} {target_qty} @ {target_price}). Manual reconciliation required."
+                resolved[rec.execution_id] = ExecutionOrderState.UNKNOWN
                 logger.warning("Ambiguous reconciliation for order %s (%d candidates found). Keeping UNKNOWN.", rec.execution_id, len(candidates))
             else:
                 # Check (symbol, side, quantity) if exactly 1 unique order exists on exchange
@@ -574,6 +575,7 @@ class HotPathExecutionEngine:
                     rec.state = ExecutionOrderState.UNKNOWN
                     rec.reconciliation_required = True
                     rec.message = f"AMBIGUOUS_RECONCILIATION: {len(candidates_sym_side_qty)} candidate orders found for {rec.symbol} ({target_side} {target_qty}). Manual reconciliation required."
+                    resolved[rec.execution_id] = ExecutionOrderState.UNKNOWN
                     logger.warning("Ambiguous reconciliation for order %s (%d candidates found). Keeping UNKNOWN.", rec.execution_id, len(candidates_sym_side_qty))
                 else:
                     # 0 candidates found on exchange order book
