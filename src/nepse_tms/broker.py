@@ -9,6 +9,7 @@ low-level reverse-engineered TMS HTTP mechanics.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -829,6 +830,7 @@ class TmsAsyncBroker(AsyncBroker):
         timeout: float = 40.0,
         transport: httpx.AsyncBaseTransport | None = None,
         client: TmsAsyncClient | None = None,
+        holdings_cache_ttl: float | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.client = client or TmsAsyncClient(
@@ -836,6 +838,11 @@ class TmsAsyncBroker(AsyncBroker):
         )
         self._holdings_cache: dict[str, Holding] = {}
         self._holdings_cache_ts: float = 0.0
+        self.holdings_cache_ttl: float = (
+            holdings_cache_ttl
+            if holdings_cache_ttl is not None
+            else float(os.getenv("HOLDINGS_CACHE_TTL_SECONDS", "5.0"))
+        )
         self._security_cache: dict[str, Security] = {}
         self._price_band_cache: dict[str, PriceBand] = {}
         self._price_band_cache_ts: dict[str, float] = {}
@@ -931,10 +938,23 @@ class TmsAsyncBroker(AsyncBroker):
 
     async def get_free_quantity(self, symbol: str, *, use_cache: bool = False) -> float:
         sym_clean = symbol.strip().upper()
-        if sym_clean in self._holdings_cache:
-            return self._holdings_cache[sym_clean].free_quantity
-        if use_cache and bool(self._holdings_cache):
-            return 0.0
+        now = time.time()
+        if self._holdings_cache and self._holdings_cache_ts == 0.0:
+            self._holdings_cache_ts = now
+
+        is_cache_fresh = (
+            (now - self._holdings_cache_ts) <= self.holdings_cache_ttl
+            if self._holdings_cache_ts > 0
+            else False
+        )
+
+        if use_cache and is_cache_fresh:
+            if sym_clean in self._holdings_cache:
+                return self._holdings_cache[sym_clean].free_quantity
+            elif bool(self._holdings_cache):
+                return 0.0
+
+        # Cache is expired, empty, or use_cache is False -> Query fresh from TMS
         try:
             fq = await self.client.free_quantity(symbol)
             if sym_clean in self._holdings_cache:
@@ -949,10 +969,12 @@ class TmsAsyncBroker(AsyncBroker):
             return fq
         except AuthenticationError:
             raise
-        except httpx.TimeoutException as exc:
+        except (httpx.TimeoutException, httpx.ConnectTimeout) as exc:
             raise BrokerTimeoutError(f"Free quantity query timed out: {exc}") from exc
-        except httpx.NetworkError as exc:
+        except (httpx.NetworkError, httpx.ConnectError) as exc:
             raise BrokerConnectionError(f"Network failure querying free quantity: {exc}") from exc
+        except Exception as exc:
+            raise TmsApiError(f"Failed to query fresh free quantity for {symbol}: {exc}") from exc
 
     async def get_orders(self, symbol: str | None = None) -> list[Order]:
         try:

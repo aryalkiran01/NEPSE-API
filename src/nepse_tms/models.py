@@ -12,8 +12,22 @@ a real quantity or price.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import IntEnum
+from enum import Enum, IntEnum
 from typing import Any
+
+
+class OrderMode(str, Enum):
+    """Execution timing mode."""
+
+    NORMAL = "NORMAL"
+    AMO = "AMO"
+
+
+class OrderType(str, Enum):
+    """Order price type."""
+
+    LIMIT = "LIMIT"
+    MARKET = "MARKET"
 
 
 class Side(IntEnum):

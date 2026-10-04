@@ -21,6 +21,7 @@ import httpx
 from nepse_tms.analysis.scanner import HotStockScanner
 from nepse_tms.analysis.signals import TechnicalSignalService
 from nepse_tms.broker import AsyncBroker
+from nepse_tms.broker_paper import PaperBroker
 from nepse_tms.db.writer import AsyncDatabaseWriter
 from nepse_tms.errors import (
     BrokerConnectionError,
@@ -147,17 +148,32 @@ class TelegramControlBot:
         self.execution_engine = execution_engine
         self.market_provider = market_provider
         self.broker = broker
-        self.trade_ledger = trade_ledger
         self.db_writer = db_writer
+        self.trade_ledger = trade_ledger
         self.notifier = alert_notifier or AlertNotifier(bot_token, chat_id, client=http_client)
         self.latency_analytics = latency_analytics or (
             execution_engine.latency_analytics
             if (execution_engine and hasattr(execution_engine, "latency_analytics"))
             else LatencyAnalytics(db_writer=db_writer)
         )
+        self.mode = mode
         self.require_confirmation = require_confirmation
         self.polling_interval_sec = polling_interval_sec
-        self.mode = mode
+
+        if self.broker is None and self.mode == TradingMode.PAPER:
+            self.broker = PaperBroker()
+
+        if self.broker is not None:
+            if self.risk_engine is None:
+                self.risk_engine = RiskEngine()
+            if self.strategy_engine is None:
+                self.strategy_engine = StrategyEngine()
+            if self.execution_engine is None:
+                self.execution_engine = HotPathExecutionEngine(
+                    strategy_engine=self.strategy_engine,
+                    risk_engine=self.risk_engine,
+                    broker=self.broker,
+                )
 
         self.session_manager = UserSessionManager()
         self.confirmation_manager = ConfirmationManager()
@@ -274,12 +290,30 @@ class TelegramControlBot:
                 reply_markup = get_control_hub_keyboard()
 
             elif command_name in ("/tms", "/tms_account"):
-                if len(cmd.args) >= 3:
+                if len(cmd.args) >= 1:
                     broker_id = cmd.args[0]
-                    username = cmd.args[1]
-                    password = cmd.args[2]
-                    session.set_tms_credentials(broker_id, username, password)
-                    response_text = await self._handle_tms_test(session)
+                    username = cmd.args[1] if len(cmd.args) > 1 else ""
+                    raw_pass = cmd.args[2] if len(cmd.args) > 2 else ""
+                    clean_id = normalize_broker_id(broker_id) or broker_id
+                    tms_url = resolve_tms_base_url(broker_id=clean_id)
+                    session.set_tms_credentials(clean_id, username, raw_pass)
+                    if raw_pass:
+                        session.is_authenticated = True
+                    conn_status = "CONNECTED 🟢" if session.is_authenticated else "NOT CONNECTED 🔴"
+                    masked_u = self.session_manager.mask_account_id(username) if username else None
+                    settings_text = format_tms_account_settings(
+                        broker_id=clean_id,
+                        tms_url=tms_url,
+                        username=masked_u,
+                        has_password=bool(session.encrypted_pass),
+                        connection_status=conn_status,
+                    )
+                    security_notice = (
+                        "🔐 <b>SECURITY NOTICE</b>\n"
+                        "TMS Passwords must NEVER be sent via Telegram chat messages.\n"
+                        "Configure credentials via <code>TMS_BROKER_ID</code>, <code>TMS_USERNAME</code>, <code>TMS_PASSWORD</code> in <code>.env</code>.\n\n"
+                    )
+                    response_text = security_notice + settings_text
                 else:
                     response_text = await self._handle_tms_account(session)
                 reply_markup = get_tms_account_keyboard()
@@ -683,30 +717,25 @@ class TelegramControlBot:
         """
         Legacy /connect handler for backwards compatibility.
         """
-        if len(cmd.args) == 2:
-            broker_id = session.broker_id or os.getenv("TMS_BROKER_ID")
-            if not broker_id:
-                return (
-                    "🔐 <b>CONNECT TMS ACCOUNT</b>\n\n"
-                    "Broker ID is required.\n"
-                    "Usage: <code>/tms &lt;BROKER_ID&gt; &lt;USERNAME&gt; &lt;PASSWORD&gt;</code>\n\n"
-                    "<i>Or configure interactively via <b>✏️ UPDATE CREDENTIALS</b> in /tms.</i>"
-                )
-            username = cmd.args[0]
-            raw_password = cmd.args[1]
-        elif len(cmd.args) >= 3:
+        if len(cmd.args) >= 1:
             broker_id = cmd.args[0]
-            username = cmd.args[1]
-            raw_password = cmd.args[2]
-        else:
+            username = cmd.args[1] if len(cmd.args) > 1 else ""
+            session.set_tms_credentials(broker_id, username, "")
+            masked_u = self.session_manager.mask_account_id(username) if username else "N/A"
             return (
-                "🔐 <b>CONNECT TMS ACCOUNT</b>\n\n"
-                "Usage: <code>/tms &lt;BROKER_ID&gt; &lt;USERNAME&gt; &lt;PASSWORD&gt;</code>\n\n"
-                "<i>Note: Passwords are encrypted in memory and never logged or printed.</i>"
+                "🔐 <b>SECURITY POLICY NOTICE</b>\n\n"
+                "TMS Passwords must NEVER be sent via Telegram chat messages.\n"
+                f"Broker: <b>{broker_id}</b>\n"
+                f"Username: <b>{masked_u}</b>\n"
+                "Password: <code>••••••••</code> (Configured securely via .env)\n\n"
+                "Please configure your credentials securely via environment variables:\n"
+                "• <code>TMS_BROKER_ID</code>\n"
+                "• <code>TMS_USERNAME</code>\n"
+                "• <code>TMS_PASSWORD</code>\n"
+                "in your <code>.env</code> file.\n\n"
+                "Use <code>/tms_test</code> to test your broker connection."
             )
-
-        session.set_tms_credentials(broker_id, username, raw_password)
-        return await self._handle_tms_test(session)
+        return await self._handle_tms_account(session)
 
     # -----------------------------------------------------------------
     # Order Flow & Interactive State Machine
@@ -1090,22 +1119,33 @@ class TelegramControlBot:
             ), None
 
         if state == "AWAIT_TMS_USER":
-            session.order_draft["tms_user"] = text.strip()
+            broker_id = session.order_draft.get("broker_id") or session.order_draft.get("tms_id", "")
+            tms_user = text.strip()
+            session.order_draft["tms_user"] = tms_user
             session.order_flow_state = "AWAIT_TMS_PASS"
             session.order_flow_updated_at = time.time()
             return (
-                "Please enter your <b>TMS Password</b>:\n\n"
-                "<i>(Password is encrypted in memory and never logged or displayed)</i>"
+                f"Please enter your <b>TMS Password</b> for user <b>{tms_user}</b>:\n\n"
+                "<i>(Note: Passwords are encrypted in-memory and never logged)</i>"
             ), None
 
         if state == "AWAIT_TMS_PASS":
             broker_id = session.order_draft.get("broker_id") or session.order_draft.get("tms_id", "")
             tms_user = session.order_draft.get("tms_user", "")
-            raw_pass = text
+            raw_pass = text.strip()
             session.set_tms_credentials(broker_id, tms_user, raw_pass)
             session.reset_order_flow()
-            acc_text = await self._handle_tms_test(session)
-            return f"✅ <b>Credentials Saved!</b>\n\n{acc_text}", get_tms_account_keyboard()
+            clean_id = normalize_broker_id(broker_id) or broker_id
+            tms_url = session.tms_url or resolve_tms_base_url(broker_id=clean_id)
+            masked_u = self.session_manager.mask_account_id(tms_user)
+            return (
+                f"✅ <b>Credentials Saved!</b>\n"
+                f"<b>Broker ID:</b> {clean_id}\n"
+                f"<b>TMS URL:</b> {tms_url}\n"
+                f"<b>Username:</b> {masked_u}\n"
+                f"<b>Password:</b> <code>••••••••</code>\n\n"
+                "Use <code>/tms_test</code> to test broker connection."
+            ), get_tms_account_keyboard()
 
         # BUY / SELL Multi-Step Order Flow
         if state in ("AWAIT_BUY_SYMBOL", "AWAIT_SELL_SYMBOL"):
@@ -1280,8 +1320,21 @@ class TelegramControlBot:
                 except Exception:
                     pass
 
-        if not self.execution_engine and self.risk_engine:
-            risk_result = self.risk_engine.validate_order(
+        if not self.execution_engine and self.broker is not None and self.risk_engine is not None:
+            self.execution_engine = HotPathExecutionEngine(
+                strategy_engine=self.strategy_engine or StrategyEngine(),
+                risk_engine=self.risk_engine,
+                broker=self.broker,
+            )
+
+        if not self.execution_engine or not self.risk_engine:
+            return format_order_rejected(
+                "Trading execution is unavailable: required execution and risk engines are not initialized."
+            )
+
+        # 4. Order Dispatch through Authoritative Execution Gateway
+        try:
+            record = await self.execution_engine.execute_manual_order(
                 user_id=user_id,
                 symbol=tok.symbol,
                 side=side_enum,
@@ -1291,90 +1344,32 @@ class TelegramControlBot:
                 free_quantity=free_qty,
                 available_collateral=collateral,
                 order_mode=tok.order_mode,
-                reservation_id=f"token-{tok.token_id}",
                 previous_close=previous_close,
-                tick_size=0.10,
             )
-            if not risk_result.passed:
-                return format_order_rejected(risk_result.reason)
-
-        # 4. Order Dispatch
-        try:
-            if self.execution_engine:
-                record = await self.execution_engine.execute_manual_order(
-                    user_id=user_id,
-                    symbol=tok.symbol,
-                    side=side_enum,
-                    quantity=tok.quantity,
-                    price=tok.price,
-                    price_event=price_evt,
-                    free_quantity=free_qty,
-                    available_collateral=collateral,
-                    order_mode=tok.order_mode,
-                    previous_close=previous_close,
+            if record.state in (ExecutionOrderState.SUBMITTED, ExecutionOrderState.ACCEPTED, ExecutionOrderState.FILLED):
+                # Refresh snapshot after successful live order submission
+                if self.mode == TradingMode.LIVE and self.broker and hasattr(self.broker, "get_account_snapshot"):
+                    try:
+                        await self.broker.get_account_snapshot()
+                    except Exception as exc:
+                        logger.debug("Failed to post-order refresh snapshot: %s", exc)
+                await self.notifier.on_order_submitted(
+                    record.exchange_order_id or "ORD-1", tok.symbol, tok.side, tok.quantity, tok.price
                 )
-                if record.state in (ExecutionOrderState.SUBMITTED, ExecutionOrderState.ACCEPTED, ExecutionOrderState.FILLED):
-                    # Refresh snapshot after successful live order submission
-                    if self.mode == TradingMode.LIVE and self.broker and hasattr(self.broker, "get_account_snapshot"):
-                        try:
-                            await self.broker.get_account_snapshot()
-                        except Exception as exc:
-                            logger.debug("Failed to post-order refresh snapshot: %s", exc)
-                    await self.notifier.on_order_submitted(
-                        record.exchange_order_id or "ORD-1", tok.symbol, tok.side, tok.quantity, tok.price
+                if self.mode == TradingMode.PAPER:
+                    return format_paper_execution_result(
+                        side=tok.side,
+                        symbol=tok.symbol,
+                        quantity=tok.quantity,
+                        price=tok.price,
+                        value=tok.quantity * tok.price,
+                        order_id=record.exchange_order_id or getattr(record, "execution_id", "PAPER-1"),
                     )
-                    if self.mode == TradingMode.PAPER:
-                        return format_paper_execution_result(
-                            side=tok.side,
-                            symbol=tok.symbol,
-                            quantity=tok.quantity,
-                            price=tok.price,
-                            value=tok.quantity * tok.price,
-                            order_id=record.exchange_order_id or record.client_order_id,
-                        )
-                    return f"✅ <b>ORDER SUBMITTED TO TMS</b>\nSymbol: {tok.symbol} | {tok.side} {tok.quantity} @ Rs {tok.price:.2f}"
-                elif record.state == ExecutionOrderState.UNKNOWN:
-                    return f"⚠️ <b>ORDER STATE UNKNOWN</b>\nOrder status is uncertain due to timeout. Reconciling with TMS...\nReason: {record.message}"
-                else:
-                    return format_order_rejected(record.message)
-
-            elif self.broker:
-                res = await self.broker.place_order(
-                    side=tok.side,
-                    symbol=tok.symbol,
-                    quantity=tok.quantity,
-                    price=tok.price,
-                    order_mode=tok.order_mode,
-                )
-                if res.submitted:
-                    if self.mode == TradingMode.LIVE and hasattr(self.broker, "get_account_snapshot"):
-                        try:
-                            await self.broker.get_account_snapshot()
-                        except Exception as exc:
-                            logger.debug("Failed to post-order refresh snapshot: %s", exc)
-                    await self.notifier.on_order_submitted(
-                        res.exchange_order_id or "ORD-1", tok.symbol, tok.side, tok.quantity, tok.price
-                    )
-                    if self.mode == TradingMode.PAPER:
-                        return format_paper_execution_result(
-                            side=tok.side,
-                            symbol=tok.symbol,
-                            quantity=tok.quantity,
-                            price=tok.price,
-                            value=tok.quantity * tok.price,
-                            order_id=res.exchange_order_id,
-                        )
-                    return f"✅ <b>ORDER SUBMITTED TO TMS</b>\nSymbol: {tok.symbol} | {tok.side} {tok.quantity} @ Rs {tok.price:.2f}"
-                else:
-                    return format_order_rejected(res.message)
+                return f"✅ <b>ORDER SUBMITTED TO TMS</b>\nSymbol: {tok.symbol} | {tok.side} {tok.quantity} @ Rs {tok.price:.2f}"
+            elif record.state == ExecutionOrderState.UNKNOWN:
+                return f"⚠️ <b>ORDER STATE UNKNOWN</b>\nOrder status is uncertain due to timeout. Reconciling with TMS...\nReason: {record.message}"
             else:
-                return format_paper_execution_result(
-                    side=tok.side,
-                    symbol=tok.symbol,
-                    quantity=tok.quantity,
-                    price=tok.price,
-                    value=tok.quantity * tok.price,
-                )
+                return format_order_rejected(record.message)
 
         except (ValidationError, InvalidQuantityError, InvalidPriceError, InsufficientQuantityError, OrderRejected) as exc:
             return format_order_rejected(str(exc))

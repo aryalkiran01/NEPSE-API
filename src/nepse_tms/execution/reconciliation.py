@@ -18,6 +18,7 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -295,6 +296,20 @@ class FileStateStore(StateStore):
 # -----------------------------------------------------------------------------
 
 
+class MatchStatus(str, Enum):
+    MATCHED = "MATCHED"
+    AMBIGUOUS = "AMBIGUOUS"
+    NOT_FOUND = "NOT_FOUND"
+
+
+@dataclass
+class MatchResult:
+    status: MatchStatus
+    order: Optional[Order] = None
+    candidate_count: int = 0
+    message: str = ""
+
+
 class OrderMatcher:
     """
     Matches local ExecutionRecord / ExecutionIntent against remote TMS orders.
@@ -302,58 +317,88 @@ class OrderMatcher:
     Order Matching Rules:
     1. Primary match: exact exchange_order_id match.
     2. Fallback match: exact tuple matching on (symbol, side, quantity, price).
-    3. Strict safety: if multiple orders match or criteria fail, returns None (no heuristic guessing).
+    3. Strict safety: if multiple orders match, returns AMBIGUOUS (never guess or falsely reject).
     """
 
-    @staticmethod
-    def match_order(
+    @classmethod
+    def match_order_detailed(
+        cls,
         record: ExecutionRecord,
         tms_orders: List[Order],
-    ) -> Optional[Order]:
+    ) -> MatchResult:
         if not tms_orders:
-            return None
+            return MatchResult(status=MatchStatus.NOT_FOUND, candidate_count=0, message="Empty TMS order book")
 
         # 1. Primary match: exchange_order_id
         if record.exchange_order_id:
             for order in tms_orders:
-                if (
-                    order.exchange_order_id == record.exchange_order_id
-                    or str(order.id) == record.exchange_order_id
-                ):
-                    return order
-
-        # If intent missing, cannot perform tuple match safely
-        if not record.intent:
-            return None
-
-        intent = record.intent
+                oid = getattr(order, "exchange_order_id", None) or str(getattr(order, "id", ""))
+                if oid and oid == str(record.exchange_order_id):
+                    return MatchResult(status=MatchStatus.MATCHED, order=order, candidate_count=1)
 
         # 2. Fallback match: (symbol, side, quantity, price)
+        target_sym = record.symbol.strip().upper()
+        target_side = record.side or (record.intent.side if record.intent else None)
+        target_qty = record.quantity if (record.quantity is not None and record.quantity > 0) else (record.intent.quantity if record.intent else None)
+        target_price = record.price if (record.price is not None and record.price > 0.0) else (record.intent.limit_price if record.intent else None)
+
+        # 2a. Match on exact (symbol, side, quantity, price)
         candidates: List[Order] = []
         for order in tms_orders:
-            if order.symbol.strip().upper() != record.symbol.strip().upper():
+            if order.symbol.strip().upper() != target_sym:
                 continue
-            if order.side != intent.side:
+            if target_side is not None and order.side != target_side:
                 continue
-            if int(order.quantity) != intent.quantity:
+            if target_qty is not None and int(order.quantity) != int(target_qty):
                 continue
-            if abs(order.price - intent.limit_price) > 1e-4:
+            if target_price is not None and abs(float(order.price) - float(target_price)) > 1e-4:
                 continue
             candidates.append(order)
 
         if len(candidates) == 1:
-            return candidates[0]
+            return MatchResult(status=MatchStatus.MATCHED, order=candidates[0], candidate_count=1)
         elif len(candidates) > 1:
-            # Ambiguous matching: multiple identical orders exist on exchange!
-            # Reject matching to avoid unsafe heuristic assignment.
             logger.warning(
-                "Ambiguous order match for intent %s (%d candidate orders found)",
-                intent.execution_id,
+                "Ambiguous order match for record %s (%d candidate orders found on TMS)",
+                record.execution_id,
                 len(candidates),
             )
-            return None
+            return MatchResult(
+                status=MatchStatus.AMBIGUOUS,
+                candidate_count=len(candidates),
+                message=f"Ambiguous order match: {len(candidates)} candidate orders found for {target_sym}",
+            )
 
-        return None
+        # 2b. Match on (symbol, side, quantity) if exactly 1 unique candidate order exists on exchange
+        candidates_sym_side_qty: List[Order] = []
+        for order in tms_orders:
+            if order.symbol.strip().upper() != target_sym:
+                continue
+            if target_side is not None and order.side != target_side:
+                continue
+            if target_qty is not None and int(order.quantity) != int(target_qty):
+                continue
+            candidates_sym_side_qty.append(order)
+
+        if len(candidates_sym_side_qty) == 1:
+            return MatchResult(status=MatchStatus.MATCHED, order=candidates_sym_side_qty[0], candidate_count=1)
+        elif len(candidates_sym_side_qty) > 1:
+            return MatchResult(
+                status=MatchStatus.AMBIGUOUS,
+                candidate_count=len(candidates_sym_side_qty),
+                message=f"Ambiguous order match: {len(candidates_sym_side_qty)} candidate orders found for {target_sym}",
+            )
+
+        return MatchResult(status=MatchStatus.NOT_FOUND, candidate_count=0, message="No matching order found on TMS")
+
+    @classmethod
+    def match_order(
+        cls,
+        record: ExecutionRecord,
+        tms_orders: List[Order],
+    ) -> Optional[Order]:
+        res = cls.match_order_detailed(record, tms_orders)
+        return res.order if res.status == MatchStatus.MATCHED else None
 
 
 # -----------------------------------------------------------------------------
@@ -421,8 +466,9 @@ class ReconciliationEngine:
         tms_orders = await self.broker.get_orders()
 
         for record in unknown_records:
-            matched = self.order_matcher.match_order(record, tms_orders)
-            if matched:
+            match_res = self.order_matcher.match_order_detailed(record, tms_orders)
+            if match_res.status == MatchStatus.MATCHED and match_res.order:
+                matched = match_res.order
                 record.exchange_order_id = matched.exchange_order_id or str(matched.id)
                 record.reconciliation_required = False
                 if matched.is_filled:
@@ -445,6 +491,20 @@ class ReconciliationEngine:
                     record.execution_id,
                     record.state.value,
                     record.exchange_order_id,
+                )
+            elif match_res.status == MatchStatus.AMBIGUOUS:
+                # CRITICAL SAFETY: Multiple candidate orders found on exchange! DO NOT GUESS or REJECT!
+                record.state = ExecutionOrderState.UNKNOWN
+                record.reconciliation_required = True
+                record.message = (
+                    f"AMBIGUOUS_RECONCILIATION: {match_res.candidate_count} candidate orders found on TMS order book. "
+                    "Manual reconciliation required."
+                )
+                self.store.save_execution_record(record)
+                logger.warning(
+                    "Reconciliation AMBIGUOUS for order %s (%d candidate orders). Kept as UNKNOWN.",
+                    record.execution_id,
+                    match_res.candidate_count,
                 )
             else:
                 # Order NOT found on exchange order book

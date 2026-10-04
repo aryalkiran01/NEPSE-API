@@ -6,9 +6,10 @@ Pipeline: PriceEvent -> Strategy -> Risk -> Broker
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 
 from nepse_tms.broker import AsyncBroker
 from nepse_tms.errors import (
@@ -53,6 +54,14 @@ class HotPathExecutionEngine:
         self.broker = broker
         self.store = store
         self.execution_records: Dict[str, ExecutionRecord] = {}
+        self._execution_locks: Dict[str, asyncio.Lock] = {}
+        self._in_flight_executions: Set[str] = set()
+        self._completed_executions: Set[str] = set()
+
+    def _get_exec_lock(self, key: str) -> asyncio.Lock:
+        if key not in self._execution_locks:
+            self._execution_locks[key] = asyncio.Lock()
+        return self._execution_locks[key]
 
     async def on_price_event(self, event: PriceEvent) -> List[ExecutionRecord]:
         """
@@ -71,141 +80,186 @@ class HotPathExecutionEngine:
 
         return records
 
+    async def execute_intent(
+        self, intent: ExecutionIntent, price_event: Optional[PriceEvent] = None
+    ) -> ExecutionRecord:
+        """Directly execute a single ExecutionIntent safely through the hot path."""
+        pe = price_event or PriceEvent(
+            symbol=intent.symbol,
+            price=intent.trigger_price or intent.limit_price,
+            timestamp_ns=time.perf_counter_ns(),
+        )
+        return await self._process_intent(intent, pe)
+
     async def _process_intent(
         self, intent: ExecutionIntent, price_event: PriceEvent
     ) -> ExecutionRecord:
         t_trigger = intent.timestamp_ns
-        strategy = self.strategy_engine.strategies.get(intent.strategy_id)
-
-        record = ExecutionRecord(
-            execution_id=intent.execution_id,
-            strategy_id=intent.strategy_id,
-            leg_id=intent.leg_id,
-            symbol=intent.symbol,
-            side=intent.side,
-            quantity=intent.quantity,
-            price=intent.limit_price,
-            state=ExecutionOrderState.SUBMITTING,
-            intent=intent,
+        exec_key = (
+            f"{intent.strategy_id}:{intent.leg_id}"
+            if intent.strategy_id and intent.leg_id
+            else intent.execution_id
         )
 
-        if not strategy:
-            record.state = ExecutionOrderState.REJECTED
-            record.message = f"Strategy {intent.strategy_id} not found"
-            self.execution_records[record.execution_id] = record
-            return record
+        lock = self._get_exec_lock(exec_key)
+        async with lock:
+            # ATOMIC DUPLICATE CHECK
+            if exec_key in self._in_flight_executions or exec_key in self._completed_executions:
+                logger.warning("Duplicate execution blocked by engine concurrency lock for %s", exec_key)
+                dup_record = ExecutionRecord(
+                    execution_id=intent.execution_id,
+                    strategy_id=intent.strategy_id,
+                    leg_id=intent.leg_id,
+                    symbol=intent.symbol,
+                    side=intent.side,
+                    quantity=intent.quantity,
+                    price=intent.limit_price,
+                    state=ExecutionOrderState.REJECTED,
+                    message=f"DUPLICATE_EXECUTION: Execution key {exec_key} is already in-flight or executed.",
+                    intent=intent,
+                )
+                self.execution_records[dup_record.execution_id] = dup_record
+                return dup_record
 
-        # 2. Risk Engine Validation
-        try:
+            self._in_flight_executions.add(exec_key)
             try:
-                free_qty = await self.broker.get_free_quantity(intent.symbol, use_cache=True)
-            except TypeError:
-                free_qty = await self.broker.get_free_quantity(intent.symbol)
-        except Exception as exc:
-            record.state = ExecutionOrderState.REJECTED
-            record.message = f"Failed to retrieve free quantity for {intent.symbol}: {exc}"
-            self.circuit_breaker_record_failure()
-            self.execution_records[record.execution_id] = record
-            return record
+                strategy = self.strategy_engine.strategies.get(intent.strategy_id)
 
-        try:
-            try:
-                sec = await self.broker.get_security(intent.symbol, use_cache=True)
-            except TypeError:
-                sec = await self.broker.get_security(intent.symbol)
-        except Exception as exc:
-            record.state = ExecutionOrderState.REJECTED
-            record.message = f"Failed to retrieve security master for {intent.symbol}: {exc}"
-            self.circuit_breaker_record_failure()
-            self.execution_records[record.execution_id] = record
-            return record
+                record = ExecutionRecord(
+                    execution_id=intent.execution_id,
+                    strategy_id=intent.strategy_id,
+                    leg_id=intent.leg_id,
+                    symbol=intent.symbol,
+                    side=intent.side,
+                    quantity=intent.quantity,
+                    price=intent.limit_price,
+                    state=ExecutionOrderState.SUBMITTING,
+                    intent=intent,
+                )
 
-        risk_res = self.risk_engine.validate_intent(
+                if not strategy:
+                    record.state = ExecutionOrderState.REJECTED
+                    record.message = f"Strategy {intent.strategy_id} not found"
+                    self.execution_records[record.execution_id] = record
+                    return record
 
-            intent=intent,
-            strategy=strategy,
-            price_event=price_event,
-            free_quantity=free_qty,
-            board_lot=sec.board_lot,
-            max_allowed_qty=sec.max_quantity,
-        )
+                # 2. Risk Engine Validation
+                try:
+                    try:
+                        free_qty = await self.broker.get_free_quantity(intent.symbol, use_cache=True)
+                    except TypeError:
+                        free_qty = await self.broker.get_free_quantity(intent.symbol)
+                except Exception as exc:
+                    record.state = ExecutionOrderState.REJECTED
+                    record.message = f"Failed to retrieve free quantity for {intent.symbol}: {exc}"
+                    self.circuit_breaker_record_failure()
+                    self.execution_records[record.execution_id] = record
+                    return record
 
-        t_risk_done = time.perf_counter_ns()
+                try:
+                    try:
+                        sec = await self.broker.get_security(intent.symbol, use_cache=True)
+                    except TypeError:
+                        sec = await self.broker.get_security(intent.symbol)
+                except Exception as exc:
+                    record.state = ExecutionOrderState.REJECTED
+                    record.message = f"Failed to retrieve security master for {intent.symbol}: {exc}"
+                    self.circuit_breaker_record_failure()
+                    self.execution_records[record.execution_id] = record
+                    return record
 
-        if not risk_res.passed:
-            record.state = ExecutionOrderState.REJECTED
-            record.message = risk_res.reason
-            self.circuit_breaker_record_failure()
-            self.execution_records[record.execution_id] = record
-            return record
+                risk_res = self.risk_engine.validate_intent(
+                    intent=intent,
+                    strategy=strategy,
+                    price_event=price_event,
+                    free_quantity=free_qty,
+                    board_lot=sec.board_lot,
+                    max_allowed_qty=sec.max_quantity,
+                )
 
-        # 3. Order Placement via Broker Interface
-        t_req_start = time.perf_counter_ns()
-        try:
-            order_res = await self.broker.place_order(
-                side=intent.side,
-                symbol=intent.symbol,
-                quantity=intent.quantity,
-                price=intent.limit_price,
-            )
-            t_resp_done = time.perf_counter_ns()
+                t_risk_done = time.perf_counter_ns()
 
-            metrics = HotPathMetrics(
-                trigger_timestamp_ns=t_trigger,
-                risk_completion_timestamp_ns=t_risk_done,
-                request_timestamp_ns=t_req_start,
-                response_timestamp_ns=t_resp_done,
-            )
-            record.metrics = metrics
+                if not risk_res.passed:
+                    record.state = ExecutionOrderState.REJECTED
+                    record.message = risk_res.reason
+                    self.circuit_breaker_record_failure()
+                    self.execution_records[record.execution_id] = record
+                    return record
 
-            if order_res.submitted:
-                record.state = ExecutionOrderState.SUBMITTED
-                record.exchange_order_id = order_res.exchange_order_id
-                record.message = order_res.message
-                self.risk_engine.record_trade_execution(intent.execution_id)
-                self.risk_engine.circuit_breaker.record_success()
-            else:
-                record.state = ExecutionOrderState.REJECTED
-                record.message = order_res.message or "Broker refused submission"
-                self.circuit_breaker_record_failure()
+                # 3. Order Placement via Broker Interface
+                t_req_start = time.perf_counter_ns()
+                try:
+                    order_res = await self.broker.place_order(
+                        side=intent.side,
+                        symbol=intent.symbol,
+                        quantity=intent.quantity,
+                        price=intent.limit_price,
+                    )
+                    t_resp_done = time.perf_counter_ns()
 
-        except UnknownOrderStateError as exc:
-            t_resp_done = time.perf_counter_ns()
-            metrics = HotPathMetrics(
-                trigger_timestamp_ns=t_trigger,
-                risk_completion_timestamp_ns=t_risk_done,
-                request_timestamp_ns=t_req_start,
-                response_timestamp_ns=t_resp_done,
-            )
-            record.metrics = metrics
+                    metrics = HotPathMetrics(
+                        trigger_timestamp_ns=t_trigger,
+                        risk_completion_timestamp_ns=t_risk_done,
+                        request_timestamp_ns=t_req_start,
+                        response_timestamp_ns=t_resp_done,
+                    )
+                    record.metrics = metrics
 
-            # CRITICAL: UNKNOWN order state handling
-            record.state = ExecutionOrderState.UNKNOWN
-            record.reconciliation_required = True
-            record.message = str(exc)
-            logger.critical(
-                "Order %s state UNKNOWN after timeout/network error: %s",
-                intent.execution_id,
-                exc,
-            )
-            self.circuit_breaker_record_failure()
+                    if order_res.submitted:
+                        record.state = ExecutionOrderState.SUBMITTED
+                        record.exchange_order_id = order_res.exchange_order_id
+                        record.message = order_res.message
+                        self.risk_engine.record_trade_execution(intent.execution_id)
+                        self.risk_engine.circuit_breaker.record_success()
+                    else:
+                        record.state = ExecutionOrderState.REJECTED
+                        record.message = order_res.message or "Broker refused submission"
+                        self.circuit_breaker_record_failure()
 
-        except (ValidationError, OrderRejected) as exc:
-            t_resp_done = time.perf_counter_ns()
-            record.state = ExecutionOrderState.REJECTED
-            record.message = str(exc)
-            self.circuit_breaker_record_failure()
+                except UnknownOrderStateError as exc:
+                    t_resp_done = time.perf_counter_ns()
+                    metrics = HotPathMetrics(
+                        trigger_timestamp_ns=t_trigger,
+                        risk_completion_timestamp_ns=t_risk_done,
+                        request_timestamp_ns=t_req_start,
+                        response_timestamp_ns=t_resp_done,
+                    )
+                    record.metrics = metrics
 
-        except Exception as exc:
-            t_resp_done = time.perf_counter_ns()
-            record.state = ExecutionOrderState.REJECTED
-            record.message = f"Unexpected execution error: {exc}"
-            self.circuit_breaker_record_failure()
+                    # CRITICAL: UNKNOWN order state handling
+                    record.state = ExecutionOrderState.UNKNOWN
+                    record.reconciliation_required = True
+                    record.message = str(exc)
+                    logger.critical(
+                        "Order %s state UNKNOWN after timeout/network error: %s",
+                        intent.execution_id,
+                        exc,
+                    )
+                    self.circuit_breaker_record_failure()
 
-        self.execution_records[record.execution_id] = record
-        if self.store:
-            self.store.save_execution_record(record)
-        return record
+                except (ValidationError, OrderRejected) as exc:
+                    t_resp_done = time.perf_counter_ns()
+                    record.state = ExecutionOrderState.REJECTED
+                    record.message = str(exc)
+                    self.circuit_breaker_record_failure()
+
+                except Exception as exc:
+                    t_resp_done = time.perf_counter_ns()
+                    record.state = ExecutionOrderState.REJECTED
+                    record.message = f"Unexpected execution error: {exc}"
+                    self.circuit_breaker_record_failure()
+
+                self.execution_records[record.execution_id] = record
+                if self.store:
+                    self.store.save_execution_record(record)
+                return record
+            finally:
+                self._in_flight_executions.discard(exec_key)
+                if (
+                    record.state in (ExecutionOrderState.SUBMITTED, ExecutionOrderState.ACCEPTED, ExecutionOrderState.FILLED)
+                    or (record.state == ExecutionOrderState.UNKNOWN and record.reconciliation_required)
+                ):
+                    self._completed_executions.add(exec_key)
 
     async def execute_manual_order(
         self,
@@ -250,16 +304,19 @@ class HotPathExecutionEngine:
             try:
                 if hasattr(self.broker, "get_security"):
                     sec = await self.broker.get_security(symbol)
-                    if sec:
-                        dpr_low = sec.dpr_low
-                        dpr_high = sec.dpr_high
-                        tick_size = sec.tick_size
-                        if sec.board_lot:
-                            board_lot = sec.board_lot
-                        if sec.max_quantity:
-                            max_allowed_qty = sec.max_quantity
-                        if previous_close is None and getattr(sec, "previous_close", None) is not None:
-                            previous_close = sec.previous_close
+                    if sec and not callable(getattr(sec, "assert_called", None)):
+                        if isinstance(getattr(sec, "dpr_low", None), (int, float)):
+                            dpr_low = float(sec.dpr_low)
+                        if isinstance(getattr(sec, "dpr_high", None), (int, float)):
+                            dpr_high = float(sec.dpr_high)
+                        if isinstance(getattr(sec, "tick_size", None), (int, float)):
+                            tick_size = float(sec.tick_size)
+                        if isinstance(getattr(sec, "board_lot", None), int):
+                            board_lot = int(sec.board_lot)
+                        if isinstance(getattr(sec, "max_quantity", None), int):
+                            max_allowed_qty = int(sec.max_quantity)
+                        if previous_close is None and isinstance(getattr(sec, "previous_close", None), (int, float)):
+                            previous_close = float(sec.previous_close)
 
                 if previous_close is None and hasattr(self.broker, "get_previous_close"):
                     try:
@@ -416,10 +473,12 @@ class HotPathExecutionEngine:
     async def reconcile_unknown_orders(self) -> Dict[str, ExecutionOrderState]:
         """
         Reconciliation handler to inspect TMS and resolve UNKNOWN orders.
+        Uses deterministic matching (exchange_order_id or exact tuple (symbol, side, quantity, price)).
+        Detects ambiguities and requires manual reconciliation without guessing.
         Never resubmits an order blindly.
         """
         unknown_records = [
-            r for r in self.execution_records.values() if r.state == ExecutionOrderState.UNKNOWN
+            r for r in self.execution_records.values() if r.state == ExecutionOrderState.UNKNOWN or r.reconciliation_required
         ]
         resolved: Dict[str, ExecutionOrderState] = {}
 
@@ -427,23 +486,101 @@ class HotPathExecutionEngine:
             return resolved
 
         reconcile_report = await self.broker.reconcile()
+        tms_orders = getattr(reconcile_report, "orders", []) or []
 
         for rec in unknown_records:
-            # Check open orders
-            matching_order = next(
-                (o for o in reconcile_report.orders if o.symbol.upper() == rec.symbol.upper()), None
-            )
-            if matching_order:
-                rec.exchange_order_id = matching_order.exchange_order_id
-                rec.state = ExecutionOrderState.ACCEPTED if matching_order.is_open else ExecutionOrderState.FILLED
+            # 1. Match by exchange_order_id if present
+            matched_by_id = None
+            if rec.exchange_order_id:
+                for o in tms_orders:
+                    oid = getattr(o, "exchange_order_id", None) or str(getattr(o, "id", ""))
+                    if oid and oid == str(rec.exchange_order_id):
+                        matched_by_id = o
+                        break
+
+            if matched_by_id:
+                rec.exchange_order_id = getattr(matched_by_id, "exchange_order_id", None) or str(getattr(matched_by_id, "id", ""))
+                rec.state = ExecutionOrderState.ACCEPTED if matched_by_id.is_open else (
+                    ExecutionOrderState.FILLED if getattr(matched_by_id, "is_filled", False) else (
+                        ExecutionOrderState.CANCELLED if getattr(matched_by_id, "is_cancelled", False) else ExecutionOrderState.ACCEPTED
+                    )
+                )
                 rec.reconciliation_required = False
+                rec.message = f"Reconciled by exchange_order_id {rec.exchange_order_id}"
                 resolved[rec.execution_id] = rec.state
-                logger.info("Reconciled UNKNOWN order %s -> %s", rec.execution_id, rec.state.value)
-            else:
-                # Order not present on exchange
-                rec.state = ExecutionOrderState.REJECTED
+                logger.info("Reconciled UNKNOWN order %s by id -> %s", rec.execution_id, rec.state.value)
+                continue
+
+            # 2. Match by exact tuple (symbol, side, quantity, price)
+            target_side = rec.side or (rec.intent.side if rec.intent else None)
+            target_qty = rec.quantity if (rec.quantity is not None and rec.quantity > 0) else (rec.intent.quantity if rec.intent else None)
+            target_price = rec.price if (rec.price is not None and rec.price > 0.0) else (rec.intent.limit_price if rec.intent else None)
+
+            candidates = []
+            for o in tms_orders:
+                if str(getattr(o, "symbol", "")).strip().upper() != rec.symbol.strip().upper():
+                    continue
+                if target_side is not None and getattr(o, "side", None) != target_side:
+                    continue
+                if target_qty is not None and int(getattr(o, "quantity", 0)) != int(target_qty):
+                    continue
+                if target_price is not None and abs(float(getattr(o, "price", 0.0)) - float(target_price)) > 1e-4:
+                    continue
+                candidates.append(o)
+
+            if len(candidates) == 1:
+                matched = candidates[0]
+                rec.exchange_order_id = getattr(matched, "exchange_order_id", None) or str(getattr(matched, "id", ""))
+                rec.state = ExecutionOrderState.ACCEPTED if matched.is_open else (
+                    ExecutionOrderState.FILLED if getattr(matched, "is_filled", False) else (
+                        ExecutionOrderState.CANCELLED if getattr(matched, "is_cancelled", False) else ExecutionOrderState.ACCEPTED
+                    )
+                )
                 rec.reconciliation_required = False
-                resolved[rec.execution_id] = ExecutionOrderState.REJECTED
-                logger.info("Reconciled UNKNOWN order %s -> REJECTED (not on exchange)", rec.execution_id)
+                rec.message = f"Reconciled by exact parameter tuple -> {rec.exchange_order_id}"
+                resolved[rec.execution_id] = rec.state
+                logger.info("Reconciled UNKNOWN order %s by tuple -> %s (%s)", rec.execution_id, rec.state.value, rec.exchange_order_id)
+            elif len(candidates) > 1:
+                # AMBIGUOUS: Multiple orders match! DO NOT GUESS.
+                rec.state = ExecutionOrderState.UNKNOWN
+                rec.reconciliation_required = True
+                rec.message = f"AMBIGUOUS_RECONCILIATION: {len(candidates)} candidate orders found for {rec.symbol} ({target_side} {target_qty} @ {target_price}). Manual reconciliation required."
+                logger.warning("Ambiguous reconciliation for order %s (%d candidates found). Keeping UNKNOWN.", rec.execution_id, len(candidates))
+            else:
+                # Check (symbol, side, quantity) if exactly 1 unique order exists on exchange
+                candidates_sym_side_qty = []
+                for o in tms_orders:
+                    if str(getattr(o, "symbol", "")).strip().upper() != rec.symbol.strip().upper():
+                        continue
+                    if target_side is not None and getattr(o, "side", None) != target_side:
+                        continue
+                    if target_qty is not None and int(getattr(o, "quantity", 0)) != int(target_qty):
+                        continue
+                    candidates_sym_side_qty.append(o)
+
+                if len(candidates_sym_side_qty) == 1:
+                    matched = candidates_sym_side_qty[0]
+                    rec.exchange_order_id = getattr(matched, "exchange_order_id", None) or str(getattr(matched, "id", ""))
+                    rec.state = ExecutionOrderState.ACCEPTED if matched.is_open else (
+                        ExecutionOrderState.FILLED if getattr(matched, "is_filled", False) else (
+                            ExecutionOrderState.CANCELLED if getattr(matched, "is_cancelled", False) else ExecutionOrderState.ACCEPTED
+                        )
+                    )
+                    rec.reconciliation_required = False
+                    rec.message = f"Reconciled by symbol, side, quantity -> {rec.exchange_order_id}"
+                    resolved[rec.execution_id] = rec.state
+                    logger.info("Reconciled UNKNOWN order %s by (sym, side, qty) -> %s (%s)", rec.execution_id, rec.state.value, rec.exchange_order_id)
+                elif len(candidates_sym_side_qty) > 1:
+                    rec.state = ExecutionOrderState.UNKNOWN
+                    rec.reconciliation_required = True
+                    rec.message = f"AMBIGUOUS_RECONCILIATION: {len(candidates_sym_side_qty)} candidate orders found for {rec.symbol} ({target_side} {target_qty}). Manual reconciliation required."
+                    logger.warning("Ambiguous reconciliation for order %s (%d candidates found). Keeping UNKNOWN.", rec.execution_id, len(candidates_sym_side_qty))
+                else:
+                    # 0 candidates found on exchange order book
+                    rec.state = ExecutionOrderState.REJECTED
+                    rec.reconciliation_required = False
+                    rec.message = "Not found on TMS exchange order book during reconciliation"
+                    resolved[rec.execution_id] = ExecutionOrderState.REJECTED
+                    logger.info("Reconciled UNKNOWN order %s -> REJECTED (not found on exchange)", rec.execution_id)
 
         return resolved

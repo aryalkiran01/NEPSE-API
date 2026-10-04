@@ -34,6 +34,7 @@ Each of these cost real debugging time. Do not "simplify" them away.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -836,6 +837,13 @@ class TmsAsyncClient:
         self.client_block: dict[str, Any] | None = None
         self._host_session_id: str | None = None
         self._securities: list[Security] | None = None
+        self._refresh_lock: asyncio.Lock | None = None
+        self._last_refresh_time: float = 0.0
+
+    def _get_refresh_lock(self) -> asyncio.Lock:
+        if self._refresh_lock is None:
+            self._refresh_lock = asyncio.Lock()
+        return self._refresh_lock
 
     @property
     def _xsrf(self) -> str:
@@ -873,20 +881,27 @@ class TmsAsyncClient:
         return False
 
     async def refresh(self) -> bool:
-        response = await self.http.post(
-            f"{self.base}/tmsapi/authApi/authenticate/refresh", headers=self._headers()
-        )
-        if response.status_code != 200:
-            if "TOKEN_NOT_EXPIRED" in response.text:
+        lock = self._get_refresh_lock()
+        async with lock:
+            if self._last_refresh_time > 0 and (time.time() - self._last_refresh_time) < 2.0:
+                # Successfully refreshed recently by another concurrent coroutine
                 return True
-            logger.warning(
-                "token refresh failed: %s %s", response.status_code, response.text[:200]
+            response = await self.http.post(
+                f"{self.base}/tmsapi/authApi/authenticate/refresh", headers=self._headers()
             )
-            return False
-        data = response.json().get("data") or {}
-        if "sessionId" in data and "suid" in data:
-            self._host_session_id = _host_session(data["sessionId"], data["suid"])
-        return True
+            if response.status_code != 200:
+                if "TOKEN_NOT_EXPIRED" in response.text:
+                    self._last_refresh_time = time.time()
+                    return True
+                logger.warning(
+                    "token refresh failed: %s %s", response.status_code, response.text[:200]
+                )
+                return False
+            data = response.json().get("data") or {}
+            if "sessionId" in data and "suid" in data:
+                self._host_session_id = _host_session(data["sessionId"], data["suid"])
+            self._last_refresh_time = time.time()
+            return True
 
     async def request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         url = f"{self.base}{path}"
